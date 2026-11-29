@@ -146,7 +146,7 @@ export interface EngineDeps {
 export const TOOL_END_PREVIEW_CHARS = 2_000;
 
 /**
- * Live progress of a run tree. Payloads are redacted except `text_delta.delta`, which is raw: a secret can be split across
+ * Live progress of a run tree. Payloads are redacted except `text_delta.delta` and `thinking_delta.delta`, which are raw: a secret can be split across
  * deltas, so a consumer redacts the accumulated text. `depth` is 0 for the root run and grows by one per subagent level. */
 export type EngineEvent =
 	| {
@@ -162,6 +162,8 @@ export type EngineEvent =
 			effort: Effort;
 	  }
 	| { type: "text_delta"; runId: string; depth: number; delta: string }
+	/** A chunk of the model's reasoning, streamed before or between its text and tool calls. Providers that hide reasoning send none. */
+	| { type: "thinking_delta"; runId: string; depth: number; delta: string }
 	/** A message steered into the running turn reached the model's context. */
 	| { type: "steer_injected"; runId: string; depth: number; text: string }
 	| { type: "tool_start"; runId: string; depth: number; toolName: string; toolCallId: string; args: unknown }
@@ -1362,6 +1364,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 				case "message_update": {
 					const kind = event.assistantMessageEvent.type;
 					if (kind === "text_delta" || kind === "thinking_delta" || kind === "toolcall_delta") llmFirstChunkMs ??= now().getTime() - llmStartedAt;
+					if (event.assistantMessageEvent.type === "thinking_delta" && event.assistantMessageEvent.delta) deps.onEvent?.({ type: "thinking_delta", runId, depth, delta: event.assistantMessageEvent.delta });
 					if (event.assistantMessageEvent.type === "text_delta") {
 						llmFirstTextMs ??= now().getTime() - llmStartedAt;
 						deps.onEvent?.({ type: "text_delta", runId, depth, delta: event.assistantMessageEvent.delta });

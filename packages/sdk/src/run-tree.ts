@@ -20,6 +20,8 @@ export interface RunNode {
 	loopGuards: number;
 	/** Name of the tool in flight, or null. */
 	currentTool: string | null;
+	/** The model's reasoning so far in its current thinking step, raw like `thinking_delta` (redact before showing); null once it answers, calls a tool or the run ends. */
+	thinking: string | null;
 	error: { code: string; message: string } | null;
 	startedAt: number;
 	endedAt: number | null;
@@ -65,6 +67,7 @@ export function trackRunTree(onChange?: (node: RunNode) => void): RunTree {
 						toolCalls: 0,
 						loopGuards: 0,
 						currentTool: null,
+						thinking: null,
 						error: null,
 						startedAt: Date.now(),
 						endedAt: null,
@@ -80,8 +83,21 @@ export function trackRunTree(onChange?: (node: RunNode) => void): RunTree {
 				case "tool_start":
 					update(event.runId, (n) => {
 						n.toolCalls++;
+						n.thinking = null;
 						n.currentTool = event.toolName;
 					});
+					break;
+				case "thinking_delta":
+					update(event.runId, (n) => {
+						n.thinking = (n.thinking ?? "") + event.delta;
+					});
+					break;
+				case "text_delta":
+					// Only a node that was thinking changes, so streamed text does not fire onChange on every delta.
+					if (nodes.get(event.runId)?.thinking != null)
+						update(event.runId, (n) => {
+							n.thinking = null;
+						});
 					break;
 				case "loop_guard":
 					update(event.runId, (n) => {
@@ -103,6 +119,7 @@ export function trackRunTree(onChange?: (node: RunNode) => void): RunTree {
 						n.status = event.status;
 						n.costUsd = event.costUsd;
 						n.currentTool = null;
+						n.thinking = null;
 						n.error = event.error ?? null;
 						n.endedAt = Date.now();
 					});

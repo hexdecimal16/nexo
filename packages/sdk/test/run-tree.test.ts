@@ -31,4 +31,21 @@ describe("trackRunTree", () => {
 		expect(tree.roots()[0]?.children).toEqual([kid]);
 		expect(kid).toMatchObject({ status: "failed", currentTool: null, costUsd: 0.02, error: { code: "PROVIDER_UNAVAILABLE" } });
 	});
+
+	it("keeps the current thinking step until the model answers or calls a tool", () => {
+		const changes: string[] = [];
+		const tree = trackRunTree((n) => changes.push(n.runId));
+		tree.onEvent(start("root", null));
+		tree.onEvent({ type: "thinking_delta", runId: "root", depth: 0, delta: "check the " });
+		tree.onEvent({ type: "thinking_delta", runId: "root", depth: 0, delta: "logs" });
+		expect(tree.get("root")?.thinking).toBe("check the logs");
+		tree.onEvent({ type: "tool_start", runId: "root", depth: 0, toolName: "bash", toolCallId: "t1", args: {} });
+		expect(tree.get("root")?.thinking).toBeNull();
+		tree.onEvent({ type: "thinking_delta", runId: "root", depth: 0, delta: "found it" });
+		tree.onEvent({ type: "text_delta", runId: "root", depth: 0, delta: "Done" });
+		expect(tree.get("root")?.thinking).toBeNull();
+		const count = changes.length;
+		tree.onEvent({ type: "text_delta", runId: "root", depth: 0, delta: " now" });
+		expect(changes.length).toBe(count);
+	});
 });

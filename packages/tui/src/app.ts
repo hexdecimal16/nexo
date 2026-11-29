@@ -20,7 +20,7 @@ import { type ErrorPayload, toErrorPayload } from "@nexo/telemetry";
 import { describeSessionRule, type Prompter } from "@nexo/tools";
 import { createApprovalPrompter } from "./approvals.ts";
 import { helpText, isSkillCommand, parseSlashCommand, SLASH_COMMANDS, skillSlashCommands } from "./commands.ts";
-import { Block, DynamicLine, QueuedList, SafeContainer, SafeMarkdown, SubagentLine, SubagentPanel, Ticker, ToolLine, ViewMode } from "./components.ts";
+import { Block, DynamicLine, QueuedList, SafeContainer, SafeMarkdown, SubagentLine, SubagentPanel, ThinkingBlock, Ticker, ToolLine, ViewMode } from "./components.ts";
 import { createAutocompleteProvider } from "./file-autocomplete.ts";
 import { ImageAttachments, readClipboardImage, withImageLabels } from "./image-attachments.ts";
 import { createSessionPickerScreen, type SessionChoice } from "./session-picker.ts";
@@ -180,6 +180,10 @@ class InteractiveApp {
 	/** Footer text for the latest turn's scores, e.g. `score 0.82 ✓`; null when nothing scored it. */
 	private lastScore: string | null = null;
 	private currentText: { component: SafeMarkdown; text: string } | null = null;
+	/** The root run's thinking block while the model thinks; any other root-run event ends it. */
+	private currentThinking: { component: ThinkingBlock; text: string } | null = null;
+	/** Each running subagent's last thinking lines, for the latest line on its row. */
+	private readonly subagentThinking = new Map<string, string>();
 	private tools = new Map<string, ToolLine>();
 	private readonly view = new ViewMode();
 	private subagents = new Map<string, SubagentLine>();
@@ -612,6 +616,7 @@ class InteractiveApp {
 		this.currentText = null;
 		this.tools.clear();
 		this.subagents.clear();
+		this.subagentThinking.clear();
 		this.startTicker();
 		let result: RunResult | null = null;
 		try {
@@ -627,6 +632,7 @@ class InteractiveApp {
 			for (const line of this.tools.values()) line.interrupt();
 			for (const line of this.subagents.values()) line.interrupt();
 			this.flushSubagents();
+			this.endThinking();
 			this.currentText = null;
 		}
 		if (result) {
@@ -671,7 +677,29 @@ class InteractiveApp {
 	}
 
 	private onEvent(event: EngineEvent): void {
+		// Any other event of the root run ends its thinking block: the model answered, called a tool, or its call ended.
+		if (event.depth === 0 && event.type !== "thinking_delta") this.endThinking();
 		switch (event.type) {
+			case "thinking_delta": {
+				if (event.depth !== 0) {
+					// The subagent's row shows its latest thinking line. Whole lines are kept so redaction sees each secret entire.
+					const tail = `${this.subagentThinking.get(event.runId) ?? ""}${event.delta}`.split("\n").slice(-2).join("\n");
+					this.subagentThinking.set(event.runId, tail);
+					const latest = this.settings.redact(tail).split("\n").filter((l) => l.trim() !== "").pop() ?? "";
+					this.subagents.get(event.runId)?.thought(escapeControl(oneLine(latest.replace(/\*\*/g, ""), 160)));
+					return;
+				}
+				if (!this.currentThinking) {
+					// The answer after the thinking streams into a new block below it.
+					this.currentText = null;
+					const component = new ThinkingBlock(this.ticker, this.view);
+					this.currentThinking = { component, text: "" };
+					this.chat.addChild(component);
+				}
+				this.currentThinking.text += event.delta;
+				this.currentThinking.component.setText(escapeControlKeepLines(this.settings.redact(this.currentThinking.text)));
+				break;
+			}
 			case "steer_injected": {
 				if (event.depth !== 0) return;
 				const i = this.queued.findIndex((q) => q.steered);
@@ -694,6 +722,7 @@ class InteractiveApp {
 			}
 			case "tool_start": {
 				if (event.depth !== 0) {
+					this.subagentThinking.delete(event.runId);
 					this.subagents.get(event.runId)?.toolStarted(toolSummary(event.toolName, event.args, 50));
 					return;
 				}
@@ -726,6 +755,7 @@ class InteractiveApp {
 				if (event.depth === 0) return;
 				this.subagents.get(event.runId)?.finish(event.status, event.costUsd, event.error ? escapeControl(`${event.error.code}: ${oneLine(event.error.message, 120)}`) : "");
 				this.subagents.delete(event.runId);
+				this.subagentThinking.delete(event.runId);
 				if (!this.subagentPanel.anyRunning) this.flushSubagents();
 				break;
 			}
@@ -792,6 +822,12 @@ class InteractiveApp {
 				break;
 		}
 		this.tui.requestRender();
+	}
+
+	/** Stops the root run's thinking clock; its block stays in the chat as `thought for …`. */
+	private endThinking(): void {
+		this.currentThinking?.component.finish();
+		this.currentThinking = null;
 	}
 
 	/** Moves the finished fan-out from the live panel into the chat, where its rows stay frozen. */
@@ -1031,6 +1067,8 @@ class InteractiveApp {
 		this.lastTurnApprovalCost = 0;
 		this.lastScore = null;
 		this.currentText = null;
+		this.currentThinking = null;
+		this.subagentThinking.clear();
 		this.liveModel = null;
 		this.tools.clear();
 		this.subagents.clear();

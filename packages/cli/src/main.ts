@@ -133,12 +133,31 @@ async function runCommand(args: string[], io: CliIO, options: CliOptions): Promi
 	const budgetUsd = values.budget === undefined ? undefined : Number(values.budget);
 	if (budgetUsd !== undefined && !(Number.isFinite(budgetUsd) && budgetUsd > 0)) throw usageError("--budget must be a positive number of USD");
 
+	// The root run's thinking goes to stderr, dimmed, one line at a time: a secret split across deltas is whole within its
+	// line when the line is redacted. `thinkingLine` holds the unfinished line, null when the model is not thinking.
+	let thinkingLine: string | null = null;
+	const writeThinking = (line: string): void => {
+		const shown = line.replace(/\t/g, "  ").replace(/\*\*([^*]+)\*\*/g, "$1");
+		if (shown.trim()) io.stderr.write(`\x1b[2m  ✻ ${escapeControl(runtime.redact(shown))}\x1b[22m\n`);
+	};
+	const endThinking = (): void => {
+		if (thinkingLine !== null) writeThinking(thinkingLine);
+		thinkingLine = null;
+	};
+
 	const runtime = createRuntime({
 		env: options.env ?? process.env,
 		cwd: options.cwd ?? process.cwd(),
 		prompter: options.prompter ?? defaultPrompter(),
 		models: options.models,
 		onEvent: (event) => {
+			if (event.type === "thinking_delta" && event.depth === 0) {
+				const lines = `${thinkingLine ?? ""}${event.delta}`.split("\n");
+				thinkingLine = lines.pop() ?? "";
+				for (const line of lines) writeThinking(line);
+				return;
+			}
+			if (event.depth === 0) endThinking();
 			if (event.type === "text_delta" && event.depth === 0) io.stdout.write(event.delta);
 			if (event.type === "run_start" && event.depth > 0) io.stderr.write(`  ↳ subagent ${event.runId.slice(-6)}: ${event.instruction.split("\n")[0]?.slice(0, 80)}\n`);
 			if (event.type === "tool_start") io.stderr.write(`${"  ".repeat(event.depth)}  · ${event.toolName}\n`);
@@ -176,6 +195,7 @@ async function runCommand(args: string[], io: CliIO, options: CliOptions): Promi
 			options.signal,
 		);
 	} finally {
+		endThinking();
 		await runtime.mcp?.close();
 	}
 	io.stdout.write("\n");

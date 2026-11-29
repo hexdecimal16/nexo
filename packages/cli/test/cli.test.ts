@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { costReport, insertRun, insertSpan, listFeedback, openDb, queryRuns, resolveNexoPaths } from "@nexo/store";
 import { runRow, spanRow } from "../../store/test/fixtures.ts";
@@ -54,6 +54,20 @@ describe("nexo run", () => {
 		expect(code).toBe(0);
 		expect(t.out()).toContain("hello there");
 		expect(t.err()).toMatch(/succeeded · \$\d+\.\d{4} · trajectory \w+/);
+	});
+
+	it("prints the model's thinking on stderr, redacted, and keeps stdout for the answer", async () => {
+		const h = home(config);
+		const t = io();
+		const secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
+		const reply = fauxAssistantMessage([fauxThinking(`**Plan**\nUse ${secret} carefully.`), fauxText("the answer")]);
+		const code = await runCli(["run", "think"], t, { ...h, models: fauxModels([reply]) });
+		expect(code).toBe(0);
+		expect(t.err()).toContain("✻ Plan");
+		expect(t.err()).toContain("✻ Use");
+		expect(t.err()).not.toContain(secret);
+		expect(t.out()).toContain("the answer");
+		expect(t.out()).not.toContain("Plan");
 	});
 
 	it("sends --image files with the instruction and refuses a file that is not an image", async () => {

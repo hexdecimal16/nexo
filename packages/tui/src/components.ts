@@ -96,7 +96,7 @@ export class Block implements Component {
 
 type LineState = "running" | "ok" | "error";
 
-/** Whether tool lines show their full arguments and output (ctrl+o); shared by every line in the chat. */
+/** Whether tool lines show their full arguments and output, and thinking blocks all their lines (ctrl+o); shared by every line in the chat. */
 export class ViewMode {
 	verbose = false;
 }
@@ -151,13 +151,67 @@ export class ToolLine implements Component {
 	invalidate(): void {}
 }
 
-/** One entry per spawned subagent: task id, model, elapsed time, current tool and, on failure, the error. */
+/** Lines of a thinking block shown until ctrl+o expands it: the latest ones, so a long block shows its current step. */
+export const THINKING_TAIL_LINES = 4;
+const THINKING_INDENT = "    ";
+
+/**
+ * The model's reasoning before or between its answer and tool calls: a spinner and `thinking… 3.2s` while it streams,
+ * then `✻ thought for 9.1s`. Its latest lines show in gray italics, or all of them when verbose; `**step titles**` are bold.
+ */
+export class ThinkingBlock implements Component {
+	private text = "";
+	private endedAt: number | null = null;
+	private readonly startedAt = Date.now();
+	private wrapped: { text: string; width: number; lines: string[] } | null = null;
+	private readonly ticker: Ticker;
+	private readonly view: ViewMode;
+	constructor(ticker: Ticker, view: ViewMode) {
+		this.ticker = ticker;
+		this.view = view;
+	}
+	/** The thinking so far, already redacted and control-escaped (newlines kept). */
+	setText(text: string): void {
+		this.text = text;
+	}
+	/** Stops the clock: the model answered, called a tool, or the turn ended. */
+	finish(): void {
+		this.endedAt ??= Date.now();
+	}
+	render(width: number): string[] {
+		const body = this.bodyLines(Math.max(1, width - THINKING_INDENT.length));
+		const hidden = this.view.verbose ? 0 : Math.max(0, body.length - THINKING_TAIL_LINES);
+		const elapsed = duration((this.endedAt ?? Date.now()) - this.startedAt);
+		const head = this.endedAt === null ? `${style.cyan(this.ticker.spinner)} ${style.gray(`thinking… ${elapsed}`)}` : style.gray(`✻ thought for ${elapsed}`);
+		const more = hidden > 0 ? style.gray(` · ${hidden} earlier line${hidden === 1 ? "" : "s"} (ctrl+o to expand)`) : "";
+		const lines = ["", truncateToWidth(head + more, width)];
+		for (const line of body.slice(hidden)) lines.push(truncateToWidth(style.gray(style.italic(THINKING_INDENT + line)), width));
+		return lines;
+	}
+	/** Non-blank lines wrapped to the width; cached because the ticker re-renders the block many times a second. */
+	private bodyLines(width: number): string[] {
+		if (this.wrapped && this.wrapped.text === this.text && this.wrapped.width === width) return this.wrapped.lines;
+		const lines: string[] = [];
+		for (const line of this.text.split("\n")) {
+			if (!line.trim()) continue;
+			const shown = line.replace(/\t/g, "  ").replace(/\*\*([^*]+)\*\*/g, (_match, title: string) => style.bold(title));
+			lines.push(...wrapTextWithAnsi(shown, width));
+		}
+		this.wrapped = { text: this.text, width, lines };
+		return lines;
+	}
+	invalidate(): void {}
+}
+
+/** One entry per spawned subagent: task id, model, elapsed time, current tool or latest thinking line and, on failure, the error. */
 export class SubagentLine implements Component {
 	private state: LineState = "running";
 	private costUsd = 0;
 	private status = "";
 	private error = "";
 	private tool = "";
+	/** The latest line of the subagent's thinking, shown while no tool runs. */
+	private thinking = "";
 	private approval = "";
 	private toolCalls = 0;
 	private endedAt: number | null = null;
@@ -176,10 +230,15 @@ export class SubagentLine implements Component {
 	}
 	toolStarted(summary: string): void {
 		this.tool = summary;
+		this.thinking = "";
 		this.toolCalls++;
 	}
 	toolEnded(): void {
 		this.tool = "";
+	}
+	/** Shows the latest line of the subagent's thinking (redacted and control-escaped) until its next tool call. */
+	thought(line: string): void {
+		this.thinking = line;
 	}
 	/** Keeps only the latest auto-approval reason; it replaces the previous one instead of piling up in the chat. */
 	approved(reason: string): void {
@@ -215,6 +274,7 @@ export class SubagentLine implements Component {
 		const lines = [truncateToWidth(`${indent}  ↳ ${mark} ${style.bold(this.label)} ${this.summary}${tail}`, width)];
 		if (this.compact) return lines;
 		if (this.state === "running" && this.tool) lines.push(truncateToWidth(style.gray(`${indent}      ${this.tool}`), width));
+		if (this.state === "running" && !this.tool && this.thinking) lines.push(truncateToWidth(style.gray(`${indent}      ✻ ${this.thinking}`), width));
 		if (this.state === "running" && this.approval) lines.push(truncateToWidth(style.gray(`${indent}      auto-allowed: ${this.approval}`), width));
 		if (this.state === "error" && this.error) lines.push(truncateToWidth(style.red(`${indent}      ${this.error}`), width));
 		return lines;
