@@ -196,6 +196,10 @@ export async function assignRun(
 	const wikisDir = deps.env.deps.paths?.homeRoot;
 	if (!wikisDir || !existsSync(wikisDir)) return none;
 	if (!input.output || input.output.trim().length < 50) return none;
+	// A retried or feedback-triggered job files the run only once.
+	const feedFile = join(wikisDir, FEED_FILE);
+	const filed = `"runId":${JSON.stringify(input.run.id)}`;
+	if (existsSync(feedFile) && readFileSync(feedFile, "utf8").split("\n").some((line) => line.includes(filed))) return none;
 	const registry = readRegistry(wikisDir);
 	const active = registry.areas.filter((a) => a.status === "active");
 	if (active.length === 0) return none;

@@ -142,7 +142,13 @@ export async function runLearnJob(env: EngineEnv, job: LearnJobRow, options: { w
 			skills: playbooks,
 		});
 		// Before anything is spent: the reflector call and a curator call at least its system prompt long must fit the budget.
-		ensureLearnBudget(config, budget, estimateLearnCallUsd(env, REFLECTOR_SYSTEM.length + reflectorUser.length) + estimateLearnCallUsd(env, CURATOR_SYSTEM.length));
+		try {
+			ensureLearnBudget(config, budget, estimateLearnCallUsd(env, REFLECTOR_SYSTEM.length + reflectorUser.length) + estimateLearnCallUsd(env, CURATOR_SYSTEM.length));
+		} catch (error) {
+			// Filing the run on Home is one curator call, so it is tried even when the whole job does not fit the budget.
+			await assignAreas();
+			throw error;
+		}
 
 		const endpoint = embeddingEndpoint(config);
 		if (endpoint) {

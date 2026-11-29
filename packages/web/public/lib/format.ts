@@ -30,6 +30,11 @@ export function shortId(id: string): string {
 	return id.slice(-6);
 }
 
+/** One line of plain text: markdown heading markers dropped and whitespace collapsed. */
+export function plainLine(text: string): string {
+	return text.replace(/^\s*#{1,6}\s+/gm, "").replace(/\s+/g, " ").trim();
+}
+
 export function truncate(text: string, max: number): string {
 	return text.length > max ? `${text.slice(0, max)}…` : text;
 }

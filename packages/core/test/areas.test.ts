@@ -4,11 +4,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { getRun, RunDir, type ScoreRow } from "@nexo/store";
+import { getLearnJob, getRun, RunDir, type ScoreRow } from "@nexo/store";
+import { LearnWorker } from "../src/index.ts";
 import { type AreaRegistry, approveArea, assignRun, emptyRegistry, readRegistry, recordUnsorted, writeRegistry } from "../src/learn/areas.ts";
 import { RunBudget } from "../src/cost/budget.ts";
 import { Recorder } from "../src/engine/recorder.ts";
-import { finishedRun, makeEnv, script } from "./learn-helpers.ts";
+import { finishedRun, makeEnv, queueJob, script } from "./learn-helpers.ts";
 
 const software = { id: "software", name: "Software", scope: "Code and tools I build", examples: [], aliases: ["dev"], wikis: ["nexo"], status: "active" as const, createdAt: "2026-11-11" };
 const item = (label: string, n: number) => ({ runId: `r${n}`, label, reason: `task ${n}`, at: "2026-11-11T00:00:00.000Z" });
@@ -80,6 +81,33 @@ describe("assignRun", () => {
 		expect(readRegistry(wikisDir).unsorted.map((u) => u.label)).toEqual(["travel"]);
 		expect(readRegistry(wikisDir).areas.map((a) => a.id)).toEqual(["software"]);
 		expect(existsSync(join(wikisDir, "decisions.jsonl"))).toBe(false);
+	});
+
+	it("files a run only once when a later job for the same run assigns it again", async () => {
+		const { wikisDir, deps, run, output } = await setup({ areaId: "software", wiki: "nexo", feed: "Fixed the nexo build", decisions: [] });
+		expect((await assignRun(deps, { run, output, spans: [], scores: [] })).feed).toBe(true);
+		// The script has no reply left, so a second model call would throw.
+		expect(await assignRun(deps, { run, output, spans: [], scores: [] })).toMatchObject({ areaId: null, feed: false });
+		expect(readFileSync(join(wikisDir, "feed.jsonl"), "utf8").trim().split("\n")).toHaveLength(1);
+	});
+});
+
+describe("learn job area filing", () => {
+	it("files the run on Home even when the reflector and curator calls do not fit learning.perJobUsd", async () => {
+		// One "slow" call reserves about $0.021, so the assignment call fits $0.03 but reflector plus curator do not.
+		const env = makeEnv({ config: { models: { s1: { provider: "faux", id: "fast" }, s2: { provider: "faux", id: "slow" }, reflector: { provider: "faux", id: "slow" } }, learning: { perJobUsd: 0.03 } } });
+		const wikisDir = mkdtempSync(join(tmpdir(), "nexo-areas-"));
+		mkdirSync(join(wikisDir, "builds", "nexo"), { recursive: true });
+		env.deps.paths = { ...env.deps.paths, homeRoot: wikisDir };
+		writeRegistry(wikisDir, { ...emptyRegistry(), areas: [software] });
+		const s = script(env, ["Fixed the nexo build: the failing import in the tools package now resolves and the tests pass.", JSON.stringify({ areaId: "software", wiki: "nexo", feed: "Fixed the nexo build", decisions: [] })]);
+		const { result, learnEnv } = await finishedRun(env, { instruction: "Fix the nexo build" });
+		const job = queueJob(env, result.trajectoryId as string, "run_end");
+		await new LearnWorker(learnEnv).drain();
+		expect(getLearnJob(env.deps.db, job.id)).toMatchObject({ status: "failed", lastError: { code: "BUDGET_EXCEEDED", retryable: false } });
+		expect(s.calls()).toBe(2);
+		const feed = JSON.parse(readFileSync(join(wikisDir, "feed.jsonl"), "utf8").trim());
+		expect(feed).toMatchObject({ runId: result.trajectoryId, areaId: "software", wiki: "nexo", text: "Fixed the nexo build" });
 	});
 });
 

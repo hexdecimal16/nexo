@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
-import { listSessionRows, resolveNexoPaths } from "@nexo/store";
+import { listSessionRows, queryRuns, resolveNexoPaths } from "@nexo/store";
 import { NexoError } from "@nexo/telemetry";
 import { listHomeFolders, parseWikiMeta, resolveConfined } from "@nexo/tools";
 import type { ApiContext } from "./api.ts";
@@ -129,9 +129,10 @@ export function homeResponse(ctx: ApiContext): HomeResponse {
 	}));
 	const sessionArea = new Map<string, string>();
 	for (const f of [...feed].reverse()) if (f.sessionId && f.areaId) sessionArea.set(f.sessionId, f.areaId);
-	const sessions: HomeSession[] = listSessionRows(ctx.db, { limit: 15 }).map((s) => ({
+	// Sessions that never ran a turn have nothing to pick up; an untitled session is labelled by its latest instruction.
+	const sessions: HomeSession[] = listSessionRows(ctx.db, { limit: 15, withTurns: true }).map((s) => ({
 		id: s.id,
-		title: ctx.redact(s.title ?? ""),
+		title: ctx.redact(s.title || (queryRuns(ctx.db, { sessionId: s.id, limit: 1 }).runs[0]?.instruction ?? "")),
 		cwd: s.cwd,
 		updatedAt: s.updatedAt,
 		areaId: sessionArea.get(s.id) ?? null,
