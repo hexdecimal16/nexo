@@ -1,13 +1,13 @@
 {
   "name": "@nexo/optimize",
-  "version": "0.4.23",
+  "version": "0.4.24",
   "private": true,
   "type": "module",
   "exports": { ".": "./src/index.ts" },
   "dependencies": {
-    "@nexo/memory": "0.4.23",
-    "@nexo/store": "0.4.23",
-    "@nexo/telemetry": "0.4.23",
+    "@nexo/memory": "0.4.24",
+    "@nexo/store": "0.4.24",
+    "@nexo/telemetry": "0.4.24",
     "typebox": "1.3.27"
   }
 }
