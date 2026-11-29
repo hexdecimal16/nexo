@@ -199,7 +199,8 @@ describe("spawn", () => {
 		expect(bToolResult).toMatch(/^WRITE_CONFLICT \(retryable\): .*another task/);
 	});
 	it("keeps a child's real result and cost when its subagent span cannot be finished", async () => {
-		const env = makeEnv({ config: { models: { s1: { provider: "faux", id: "fast" }, s2: { provider: "faux", id: "pricey" } } } });
+		// A $1.20 budget with a child spending about $1 leaves under a quarter, so the parent's next request carries the budget line.
+		const env = makeEnv({ config: { models: { s1: { provider: "faux", id: "fast" }, s2: { provider: "faux", id: "pricey" } }, budgets: { estimateOutputTokens: 1 } } });
 		const finish = Recorder.prototype.finish;
 		vi.spyOn(Recorder.prototype, "finish").mockImplementation(function (this: Recorder, id, patch) {
 			if (patch.attrs && "childCostUsd" in patch.attrs) throw new Error("disk full");
@@ -218,7 +219,7 @@ describe("spawn", () => {
 			],
 			"CHILD-PRICEY": [fauxAssistantMessage("x".repeat(4000))],
 		});
-		const result = await createEngine(env.deps).run({ instruction: "PARENT", budgetUsd: 5 });
+		const result = await createEngine(env.deps).run({ instruction: "PARENT", budgetUsd: 1.2 });
 		expect(result.status).toBe("succeeded");
 		const [child] = listChildRuns(env.deps.db, result.trajectoryId as string);
 		expect(child?.status).toBe("succeeded");

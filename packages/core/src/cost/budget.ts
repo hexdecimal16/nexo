@@ -78,3 +78,15 @@ export class RunBudget {
 export function budgetLine(budget: RunBudget): string {
 	return `Budget: $${budget.remainingUsd().toFixed(4)} of $${budget.limitUsd.toFixed(2)} remaining`;
 }
+
+/** Share of a run's budget at or below which the agent's requests carry the budget line. */
+export const LOW_BUDGET_SHARE = 0.25;
+
+/**
+ * The budget line for the agent's next request, or null while more than LOW_BUDGET_SHARE of the budget is left.
+ * A line on every request made models plan around budget with nothing spent: kiro-p reports no cost, so its line
+ * stayed at 100% for the whole run and models still called the $1.00 turn budget tight.
+ */
+export function lowBudgetLine(budget: RunBudget): string | null {
+	return budget.remainingFraction() > LOW_BUDGET_SHARE ? null : budgetLine(budget);
+}

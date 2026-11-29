@@ -27,6 +27,12 @@ function sessionEnv(options: Parameters<typeof makeEnv>[0] = {}): { env: TestEnv
 	return { env, deps: env.deps, cwd };
 }
 
+/** The USD budget the engine gave a turn's run, from its run span. */
+function runBudgetUsd(deps: SessionDeps, trajectoryId: string | null): number {
+	const span = listSpans(deps.db, trajectoryId as string).find((s) => s.kind === "run");
+	return Number(span?.attrs.budgetUsd);
+}
+
 function expectCode(fn: () => unknown, code: string): NexoError {
 	try {
 		fn();
@@ -96,10 +102,10 @@ describe("session turns", () => {
 
 	it("refuses a turn once the session cap is spent and accepts it after setBudget", async () => {
 		const { env, deps, cwd } = sessionEnv({ config: { budgets: { perSessionUsd: 0.002, perRunUsd: 0.5, perTurnShare: 1, estimateOutputTokens: 1 } } });
-		let budgetLine = "";
+		let firstInput = "";
 		env.faux.setResponses([
 			async (ctx) => {
-				budgetLine = JSON.stringify(ctx.messages.at(-1));
+				firstInput = JSON.stringify(ctx.messages.at(-1));
 				return fauxAssistantMessage("x".repeat(2000));
 			},
 			fauxAssistantMessage("after raise"),
@@ -107,7 +113,8 @@ describe("session turns", () => {
 		const session = createSession(deps, { cwd, model: "faux/pricey" });
 		expect(session.budgetUsd).toBe(0.002);
 		const first = await session.turn("spend it");
-		expect(budgetLine).toContain("of $0.00 remaining");
+		// Nothing is spent before the first request, so the agent gets no budget line.
+		expect(firstInput).not.toContain("Budget:");
 		expect(first.costUsd).toBeGreaterThan(0.002);
 		expect(session.remainingUsd).toBe(0);
 
@@ -129,15 +136,9 @@ describe("session turns", () => {
 
 	it("caps each turn's run budget at the session's remaining budget", async () => {
 		const { env, deps, cwd } = sessionEnv({ config: { budgets: { perSessionUsd: 0.2, perRunUsd: 0.5, perTurnShare: 1 } } });
-		let line = "";
-		env.faux.setResponses([
-			async (ctx) => {
-				line = JSON.stringify(ctx.messages.at(-1));
-				return fauxAssistantMessage("ok");
-			},
-		]);
-		await createSession(deps, { cwd }).turn("hi");
-		expect(line).toMatch(/of \$0\.20 remaining/);
+		env.faux.setResponses([fauxAssistantMessage("ok")]);
+		const result = await createSession(deps, { cwd }).turn("hi");
+		expect(runBudgetUsd(deps, result.trajectoryId)).toBeCloseTo(0.2, 2);
 	});
 
 	it("names the session's remaining budget and /budget when it is what stopped the turn", async () => {
@@ -152,25 +153,14 @@ describe("session turns", () => {
 
 	it("caps a turn at what is left of the daily budget", async () => {
 		const { env, deps, cwd } = sessionEnv({ config: { budgets: { perSessionUsd: 5, perRunUsd: 0.5, dailyUsd: 0.3 } } });
-		let line = "";
-		env.faux.setResponses([
-			async (ctx) => {
-				line = JSON.stringify(ctx.messages.at(-1));
-				return fauxAssistantMessage("ok");
-			},
-		]);
-		await createSession(deps, { cwd }).turn("hi");
-		expect(line).toMatch(/of \$0\.30 remaining/);
+		env.faux.setResponses([fauxAssistantMessage("ok")]);
+		const result = await createSession(deps, { cwd }).turn("hi");
+		expect(runBudgetUsd(deps, result.trajectoryId)).toBeCloseTo(0.3, 2);
 	});
 
 	it("keeps its config across turns and applies a changed one from the turn after refreshConfig", async () => {
 		const { env, deps, cwd } = sessionEnv();
-		const lines: string[] = [];
-		const capture = async (ctx: TranscriptContext) => {
-			lines.push(JSON.stringify(ctx.messages.at(-1)));
-			return fauxAssistantMessage("ok");
-		};
-		env.faux.setResponses([capture, capture, capture]);
+		env.faux.setResponses([fauxAssistantMessage("ok"), fauxAssistantMessage("ok"), fauxAssistantMessage("ok")]);
 		let config = deps.config;
 		let configHash = deps.configHash;
 		let reloads = 0;
@@ -183,20 +173,20 @@ describe("session turns", () => {
 			keyReads++;
 		};
 		const session = createSession({ ...deps, reloadConfig, refreshKeys }, { cwd });
-		await session.turn("one");
+		const one = await session.turn("one");
 		config = { ...deps.config, budgets: { ...deps.config.budgets, perSessionUsd: 2.5 } };
 		configHash = "changed";
-		await session.turn("two");
+		const two = await session.turn("two");
 		await session.shell("true");
 		// Turns and ! commands re-read the keys, never the config.
 		expect(reloads).toBe(0);
 		expect(keyReads).toBe(3);
 		session.refreshConfig();
 		expect(reloads).toBe(1);
-		await session.turn("three");
-		expect(lines[0]).toMatch(/of \$1\.00 remaining/);
-		expect(lines[1]).toMatch(/of \$1\.00 remaining/);
-		expect(lines[2]).toMatch(/of \$0\.50 remaining/);
+		const three = await session.turn("three");
+		expect(runBudgetUsd(deps, one.trajectoryId)).toBeCloseTo(1, 2);
+		expect(runBudgetUsd(deps, two.trajectoryId)).toBeCloseTo(1, 2);
+		expect(runBudgetUsd(deps, three.trajectoryId)).toBeCloseTo(0.5, 2);
 	});
 
 	it("compacts older turns when the request would pass compactAt, keeping the last two turns verbatim", async () => {

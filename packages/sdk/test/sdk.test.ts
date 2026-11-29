@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createModels, fauxAssistantMessage, fauxProvider, type FauxResponseStep, fauxToolCall, getSystemMessageText } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
+import { listSpans, openDb } from "@nexo/store";
 import { checkSetup, createNexo, type EngineEvent, loadImageFile, SETTING_GROUPS } from "../src/index.ts";
 
 /** A 2×1 PNG. */
@@ -149,19 +150,21 @@ describe("createNexo", () => {
 
 describe("settings changes", () => {
 	it("apply to runs started afterwards", async () => {
-		const lines: string[] = [];
-		const capture: FauxResponseStep = (context) => {
-			lines.push(JSON.stringify(context.messages.at(-1)));
-			return fauxAssistantMessage("ok");
-		};
-		const h = setup([capture, capture]);
+		const h = setup([fauxAssistantMessage("ok"), fauxAssistantMessage("ok")]);
 		const nexo = createNexo({ home: h.home, cwd: h.root, env: h.env, models: h.models, config: { learning: { enabled: false } } });
 		try {
-			await nexo.run({ instruction: "one" });
+			const one = await nexo.run({ instruction: "one" });
 			nexo.setSetting("budgets.perRunUsd", 0.75);
-			await nexo.run({ instruction: "two" });
-			expect(lines[0]).toMatch(/of \$0\.50 remaining/);
-			expect(lines[1]).toMatch(/of \$0\.75 remaining/);
+			const two = await nexo.run({ instruction: "two" });
+			// The budget each run got, from its run span (the agent only sees a budget line once the budget runs low).
+			const db = openDb(join(h.home, "nexo.db"));
+			try {
+				const budgetOf = (id: string | null) => Number(listSpans(db, id as string).find((s) => s.kind === "run")?.attrs.budgetUsd);
+				expect(budgetOf(one.trajectoryId)).toBeCloseTo(0.5, 6);
+				expect(budgetOf(two.trajectoryId)).toBeCloseTo(0.75, 6);
+			} finally {
+				db.close();
+			}
 		} finally {
 			await nexo.close();
 		}

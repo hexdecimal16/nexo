@@ -2,7 +2,7 @@ import type { Model, Usage } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import type { NexoError } from "@nexo/telemetry";
 import { addSpend, dayScope, getSpent, monthScope, openDb } from "@nexo/store";
-import { budgetExhaustedError, budgetLine, checkAdmission, estimateCallCostUsd, priceUsage, recordSpend, RunBudget, runBudgetLimit } from "../src/index.ts";
+import { budgetExhaustedError, budgetLine, checkAdmission, lowBudgetLine, estimateCallCostUsd, priceUsage, recordSpend, RunBudget, runBudgetLimit } from "../src/index.ts";
 
 function model(cost: Partial<Model<string>["cost"]> = {}, maxTokens = 1000): Model<string> {
 	return {
@@ -77,6 +77,23 @@ describe("RunBudget", () => {
 		const b = new RunBudget(0.5);
 		b.charge(0.125);
 		expect(budgetLine(b)).toBe("Budget: $0.3750 of $0.50 remaining");
+	});
+
+	it("gives the agent a budget line only once at most a quarter of the budget is left", () => {
+		expect(lowBudgetLine(new RunBudget(1))).toBeNull();
+		const half = new RunBudget(1);
+		half.charge(0.5);
+		expect(lowBudgetLine(half)).toBeNull();
+		const quarter = new RunBudget(1);
+		quarter.charge(0.75);
+		expect(lowBudgetLine(quarter)).toBe("Budget: $0.2500 of $1.00 remaining");
+		const reserved = new RunBudget(1);
+		expect(reserved.tryReserve(0.8)).toBe(true);
+		expect(lowBudgetLine(reserved)).toBe("Budget: $0.2000 of $1.00 remaining");
+		const spent = new RunBudget(1);
+		spent.charge(2);
+		expect(lowBudgetLine(spent)).toBe("Budget: $0.0000 of $1.00 remaining");
+		expect(lowBudgetLine(new RunBudget(0))).toBe("Budget: $0.0000 of $0.00 remaining");
 	});
 });
 

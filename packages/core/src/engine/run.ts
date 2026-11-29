@@ -80,7 +80,7 @@ import { join } from "node:path";
 import { type ApprovalVerdict, createApprovalClassifier } from "../approval/classifier.ts";
 import type { NexoConfig } from "../config/schema.ts";
 import { type BudgetLimit, budgetExhaustedError, checkAdmission, recordSpend, runBudgetLimit } from "../cost/admission.ts";
-import { budgetLine, RunBudget } from "../cost/budget.ts";
+import { lowBudgetLine, RunBudget } from "../cost/budget.ts";
 import { estimateCallCostUsd, priceUsage } from "../cost/pricing.ts";
 import { clearOldToolResults, limitImages } from "./context-trim.ts";
 import {
@@ -807,7 +807,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			kind: "run",
 			name: request.skill ? `skill:${request.skill}` : "run",
 			parentSpanId: null,
-			attrs: { instruction: deps.redact(request.instruction), parentSpanId: parent?.spanId ?? null, depth, ...(request.images?.length ? { images: saveImages(runDir, "inputs/image", request.images) } : {}) },
+			attrs: { instruction: deps.redact(request.instruction), parentSpanId: parent?.spanId ?? null, depth, budgetUsd: budget.limitUsd, ...(request.images?.length ? { images: saveImages(runDir, "inputs/image", request.images) } : {}) },
 		});
 		const rootSpan = runSpan;
 		runDir.writeRunJson(runJson("running", "", null));
@@ -1213,7 +1213,9 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 					current = trimmed.messages;
 				}
 				current = limitImages(current).messages;
-				return withBudgetLine(foreignToolCallsAsText(current, active.model), budgetLine(budget));
+				current = foreignToolCallsAsText(current, active.model);
+				const note = lowBudgetLine(budget);
+				return note ? withBudgetLine(current, note) : current;
 			},
 			beforeToolCall: async ({ toolCall, args, assistantMessage }, signal) => {
 				startedCalls.add(toolCall.id);
