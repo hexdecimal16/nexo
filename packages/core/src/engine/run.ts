@@ -1,39 +1,19 @@
 import { Agent, type AgentEvent, type AgentMessage, type AgentTool } from "@earendil-works/pi-agent-core";
-import {
-	type Api,
-	type AssistantMessage,
-	type ImageContent,
-	isContextOverflow,
-	type Message,
-	type Model,
-	type Models,
-	normalizeContext,
-} from "@earendil-works/pi-ai";
+import { type Api, type ImageContent, isContextOverflow, type Message, type Model, type Models } from "@earendil-works/pi-ai";
 import {
 	createModelRegistry,
-	DEFAULT_ROUTER_POLICY,
 	type Effort,
 	type EscalationBlock,
 	type EscalationSignal,
 	type EscalationTrigger,
-	ESCALATION_BLOCK_REASONS,
 	endOfRunSignals,
-	escalationBlock,
-	isModelAllowed,
-	type ModelChoice,
 	type ModelRegistry,
 	type ResolvedModel,
-	resolveModel,
-	type RouterPolicy,
-	TriggerMonitor,
 } from "@nexo/router";
 import type { McpHub } from "@nexo/mcp";
-import { createLoadSkillTool, formatSkillIndex, parseSkillFile, type Skill, type SkillCatalog } from "@nexo/skills";
+import { formatSkillIndex, type SkillCatalog } from "@nexo/skills";
 import {
-	type ArtifactKind,
 	type ArtifactRow,
-	createArtifactSet,
-	type ArtifactSetMember,
 	type Db,
 	enqueueLearnJob,
 	getActiveArtifact,
@@ -44,9 +24,7 @@ import {
 	newId,
 	type NexoPaths,
 	recoverCrashedRuns,
-	resolveSourcedArtifact,
 	RunDir,
-	sessionRunDirs,
 	type RunJson,
 	type RunStatus,
 	type ScoreRow,
@@ -56,33 +34,15 @@ import {
 	updateRun,
 } from "@nexo/store";
 import { type ErrorPayload, type Logger, NexoError, type Redactor, toErrorPayload } from "@nexo/telemetry";
-import {
-	type ChangeTracker,
-	builtinToolDescriptions,
-	createAskUserTool,
-	createBuiltinTools,
-	createChangeTracker,
-	createPolicy,
-	createWebSearchTool,
-	FileLeases,
-	isReadOnlyCommand,
-	bashSegments,
-	matchesSessionRule,
-	type Prompter,
-	SEARCH_PROVIDER_IDS,
-	type SearchProviderId,
-	type SessionRule,
-	TOOL_OUTPUT_PREFIX,
-	type ToolPolicy,
-} from "@nexo/tools";
-import { realpathSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { type ApprovalVerdict, createApprovalClassifier } from "../approval/classifier.ts";
+import { type ChangeTracker, createChangeTracker, createPolicy, FileLeases, type Prompter, type SessionRule, type ToolPolicy } from "@nexo/tools";
+import { createApprovalClassifier } from "../approval/classifier.ts";
 import type { NexoConfig } from "../config/schema.ts";
 import { type BudgetLimit, budgetExhaustedError, checkAdmission, recordSpend, runBudgetLimit } from "../cost/admission.ts";
-import { lowBudgetLine, RunBudget } from "../cost/budget.ts";
-import { estimateCallCostUsd, priceUsage } from "../cost/pricing.ts";
-import { clearOldToolResults, limitImages } from "./context-trim.ts";
+import { RunBudget } from "../cost/budget.ts";
+import { estimateCallCostUsd } from "../cost/pricing.ts";
+import { type ApprovalClassify, ApprovalGate } from "./approval-gate.ts";
+import { compactionCall } from "./compaction-call.ts";
+import { ContextShaper } from "./context-shaper.ts";
 import {
 	classifyProviderError,
 	contextOverflowError,
@@ -90,36 +50,30 @@ import {
 	isFormatFailure,
 	isRetryableProviderMessage,
 	providerRetryDelayMs,
-	toolErrorText,
-	withToolErrorCodes,
 	withinRetryLimits,
 } from "./errors.ts";
-import { assistantText, contentText, estimatePromptChars, foreignToolCallsAsText, lastAssistant, recordedContent, withBudgetLine } from "./messages.ts";
-import { DEFAULT_PLANNER_PROMPT, DEFAULT_SYSTEM_PROMPT, renderSystemPrompt } from "./prompts.ts";
+import { type ActiveModel, Escalation } from "./escalation.ts";
+import { LoopGuard } from "./loop-guard.ts";
+import { assistantText, estimatePromptChars, lastAssistant } from "./messages.ts";
+import { renderSystemPrompt } from "./prompts.ts";
 import { loadProjectInstructions } from "../session/project-instructions.ts";
 import { gitProjectRoot, projectScope } from "../session/project-root.ts";
 import { environmentBlock } from "./environment.ts";
-import { createAttachMcpTool } from "./mcp-attach.ts";
 import { KIRO_P_PROVIDER, KIRO_P_REUSE_META } from "../providers/kiro-p.ts";
 import { type ApiKeyResolver, createGatedStreamFn } from "./provider-gate.ts";
 import { Recorder } from "./recorder.ts";
+import { RunCost } from "./run-cost.ts";
+import { type ArtifactSource, effectiveSkill, type RunArtifacts, type RunModels, resolveRunModels, resolveSharedWorkspace, snapshotArtifacts } from "./run-setup.ts";
+import { buildRunTools } from "./run-tools.ts";
+import { RunTrace, saveImages } from "./run-trace.ts";
+import { Steering } from "./steering.ts";
 import type { ChargedCallDeps } from "../learn/caller.ts";
 import { activePlaybook, emptyMemoryContext, playbookSection, retrieveRunMemories, type RunMemoryContext, skillAppendix } from "../learn/context.ts";
 import { continuationPrompt, scoredInstruction } from "../scoring/continuation.ts";
 import { planScoring, runScoringRound, runSelfCheck, type ScoringDeps, summarizeSpans } from "../scoring/runner.ts";
-import { judgeFamilyWarnings, loadJudgeRubric, loadRouterPolicy } from "../scoring/sources.ts";
+import { judgeFamilyWarnings } from "../scoring/sources.ts";
 
-const TOOL_RESULT_INLINE_LIMIT = 32_768;
-/** Approver calls that may be started ahead of their tool call at once (one assistant message with many calls). */
-const APPROVAL_PREFETCH_MAX = 6;
-const TOOL_RESULT_EXCERPT_CHARS = 8_000;
-
-/** The head and tail of a large tool result, with a note pointing at the saved full text. */
-function toolOutputExcerpt(text: string, pointer: string): string {
-	const omitted = text.length - 2 * TOOL_RESULT_EXCERPT_CHARS;
-	const note = `[${omitted} characters omitted. The full output is saved; read it with read({ path: "${pointer}", offset, limit }), where offset and limit count lines.]`;
-	return `${text.slice(0, TOOL_RESULT_EXCERPT_CHARS)}\n\n${note}\n\n${text.slice(-TOOL_RESULT_EXCERPT_CHARS)}`;
-}
+export { TOOL_END_PREVIEW_CHARS } from "./run-trace.ts";
 
 export interface EngineDeps {
 	config: NexoConfig;
@@ -141,9 +95,6 @@ export interface EngineDeps {
 	/** fetch for the web_search providers; tests pass a fake. */
 	fetch?: typeof fetch;
 }
-
-/** Longest tool result text carried by a `tool_end` preview (`output` carries all of it). */
-export const TOOL_END_PREVIEW_CHARS = 2_000;
 
 /**
  * Live progress of a run tree. Payloads are redacted except `text_delta.delta` and `thinking_delta.delta`, which are raw: a secret can be split across
@@ -232,16 +183,6 @@ export interface HistoryContext {
 }
 
 export type HistoryPreparer = (ctx: HistoryContext) => Promise<Message[]>;
-
-/** The tools an explore-mode subagent keeps: read-only research. */
-const EXPLORE_TOOLS: ReadonlySet<string> = new Set(["read", "web_fetch", "web_search", "load_skill"]);
-
-/** JSON with object keys sorted at every level, so the same arguments in another key order compare equal. */
-function stableJson(value: unknown): string {
-	return JSON.stringify(value, (_key, v: unknown) =>
-		v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : v,
-	);
-}
 
 export interface RunRequest {
 	instruction: string;
@@ -506,20 +447,13 @@ export function createEngine(deps: EngineDeps): Engine {
 	};
 }
 
-/** The shared workspace a run edits in place, or null when it uses its own isolated run workspace. */
-function resolveSharedWorkspace(request: RunRequest, parent: ParentLink | undefined): string | null {
-	if (parent) return parent.sharedWorkspace;
-	if (!request.workspace) return null;
-	let real: string;
-	try {
-		real = realpathSync(request.workspace);
-	} catch (cause) {
-		throw new NexoError({ code: "CONFIG_INVALID", message: `Workspace ${request.workspace} does not exist`, hint: "Pass an existing directory to --workspace", cause });
-	}
-	if (!statSync(real).isDirectory()) throw new NexoError({ code: "CONFIG_INVALID", message: `Workspace ${request.workspace} is not a directory` });
-	return real;
-}
-
+/**
+ * Runs one agent run end to end: resolve its model and workspace, snapshot its artifacts and insert its row, build the
+ * run parts and the pi agent that calls them, drive the agent (retrying provider errors), score the answer (an S2
+ * continuation per failing round), and record the terminal status. The parts own their state: `RunCost` (spend and
+ * tokens), `Escalation` (the active model and S1 -> S2 switches), `RunTrace` (spans and streaming events), `LoopGuard`,
+ * `ApprovalGate`, `ContextShaper` and `Steering`.
+ */
 export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<RunResult> {
 	const { deps, now } = env;
 	const { config, db } = deps;
@@ -551,79 +485,45 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			hint: `Available: ${[...deps.skills.skills.keys()].join(", ") || "(none)"}`,
 		}));
 	}
-	const pin = request.skill ? config.skills.pins[request.skill] : undefined;
-	let resolved: ResolvedModel;
-	let model: Model<Api>;
-	let escalationTarget: Model<Api>;
+	const runId = newId();
+	let models: RunModels;
 	let sharedWorkspace: string | null;
 	let runDir: RunDir;
-	const runId = newId();
 	try {
-		const user: ModelChoice = { model: (parent ? undefined : request.model) ?? pin?.model, effort: (parent ? undefined : request.effort) ?? pin?.effort };
-		const parentChoice: ModelChoice | undefined = parent ? { model: request.model, effort: request.effort } : undefined;
-		resolved = resolveModel({
-			user,
-			parent: parentChoice,
-			skill: skill ? { model: skill.meta.model, effort: skill.meta.effort, allowed: skill.meta.modelAllowed } : undefined,
-			roles: { s1: config.models.s1, s2: config.models.s2 },
-			remainingFraction: parent ? parent.parentRemainingFraction : budget.remainingFraction(),
-		});
-		model = env.registry.get(resolved.provider, resolved.id);
-		resolved = { ...resolved, effort: env.registry.clampEffort(model, resolved.effort) };
-		escalationTarget = env.registry.get(config.models.s2.provider, config.models.s2.id);
-		const s2Allowed = isModelAllowed("s2", skill?.meta.modelAllowed ?? ["s1", "s2"], { s1: config.models.s1, s2: config.models.s2 });
-		if (request.startOnS2 && !parent && resolved.source !== "user" && resolved.role !== "s2" && s2Allowed) {
-			// Same model and effort an escalation would switch to.
-			const s2 = config.models.s2;
-			model = escalationTarget;
-			resolved = {
-				provider: s2.provider,
-				id: s2.id,
-				role: "s2",
-				effort: env.registry.clampEffort(escalationTarget, s2.effort ?? resolved.effort),
-				source: "router",
-				effortSource: "router",
-			};
-		}
+		models = resolveRunModels(env, request, budget, parent, skill);
 		// A rollout always works in its own run workspace, never in a --workspace directory.
 		sharedWorkspace = rollout ? null : resolveSharedWorkspace(request, parent);
 		runDir = parent ? parent.runDir.child(runId) : RunDir.create(rollout?.runsRoot ?? deps.paths.runs, runId, deps.redact);
 	} catch (error) {
 		return failedResult(deps.redact, error);
 	}
+	const { model, resolved, escalationTarget } = models;
 
 	const rootRunId = parent?.rootRunId ?? runId;
 	const startedAt = now().toISOString();
 	const leases = parent?.leases ?? new FileLeases();
 	if (parent) leases.link(runId, parent.runId);
 	const logger = deps.logger.child({ run_id: runId, correlation_id: rootRunId });
+	const emit = (event: EngineEvent): void => deps.onEvent?.(event);
+	const cost = new RunCost({
+		budget,
+		overrides: config.pricingOverrides,
+		ledger: (usd) => recordSpend(db, rootRunId, usd, now(), sessionId, optimRunId),
+		onCharged: (call) => emit({ type: "llm_end", runId, depth, ...call }),
+	});
+	const budgetError = () => budgetExhaustedError(budget, input.budgetLimit ?? "run", sessionId !== null && !parent);
 	const taskGraphs: TaskGraphRecord[] = [];
-	let ownCost = 0;
-	let childCost = 0;
-	/** Approver spend (own and subagents'), kept out of every budget and ledger; the `approval_call` spans hold the detail. */
-	let approvalCost = 0;
-	let costUnknown = false;
-	let tokensIn = 0;
-	let tokensOut = 0;
 	const workspace = sharedWorkspace ?? runDir.workspaceDir;
 	let changeTracker: ChangeTracker | null = parent?.changeTracker ?? null;
 	let artifactSetId: string | null = null;
 	let workspaceFrom: { runId: string; bytes: number } | null = null;
-	/** The model requests go to; replaced by S2 when an escalation takes effect. */
-	let active = { model, resolved };
-	/** User messages steered into the run after its instruction, in the order the model saw them; scoring reads them too. */
-	const steered: string[] = [];
-	let escalations = 0;
+	/** Created once the run span exists; until then the run is on the model it starts on. */
+	let escalation: Escalation | null = null;
+	const activeModel = (): ActiveModel => escalation?.active ?? { model, resolved };
 	let continuationFailure: ErrorPayload | null = null;
-	/** Model calls of this run that ended without an error; the retry loop resets its attempt count when this grows. */
-	let completedCalls = 0;
-	/** Every model that generated part of the run (S1, and S2 after an escalation), for the judge's same-family check. */
-	const usedModels = new Map<string, { provider: string; id: string }>([[`${model.provider}/${model.id}`, { provider: model.provider, id: model.id }]]);
 	/** Every scorer result of the run, and those of its latest round. */
 	const scoreRows: ScoreRow[] = [];
 	let latestScores: ScoreRow[] = [];
-	let policy: RouterPolicy = DEFAULT_ROUTER_POLICY;
-	let rubric = "";
 	// The scorers are fixed before the run starts, so the agent cannot change them by editing a scorer file.
 	const plan = planScoring(env, skill, depth, workspace);
 	/** The skill's active playbook when the run starts with `--skill` (spec §6), snapshotted with the run's artifacts. */
@@ -631,64 +531,42 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 	const startPlaybookSection = skill && startPlaybook?.content.trim() ? playbookSection(skill.name, listPlaybookItems(db, skill.name)) : "";
 	/** Memories injected at run start; load_skill adds the skill memories it shows. */
 	let memoryContext: RunMemoryContext = emptyMemoryContext();
-	/** Charges calls made for memory (the query embedding) to this run; set once the run span exists. */
-	let memoryDeps: ChargedCallDeps | null = null;
-	/** The version a run uses for an artifact with a source: the rollout's candidate, else the sourced version (spec D2). */
-	const versionOf = (kind: ArtifactKind, name: string, source: string, nowIso: string): ArtifactRow =>
-		rolloutCandidate && rolloutCandidate.kind === kind && rolloutCandidate.name === name
-			? rolloutCandidate
-			: resolveSourcedArtifact(db, kind, name, deps.redact(source), nowIso);
-	/** The text a run uses: the source itself while its manual mirror is in use, else the promoted or candidate text. */
-	const textOf = (artifact: ArtifactRow, source: string): string => (artifact.origin === "manual" ? source : artifact.content);
-	/** A skill with the body of the version this run uses. */
-	const effectiveSkill = (s: Skill, nowIso: string): { skill: Skill; artifact: ArtifactRow } => {
-		const artifact = versionOf("skill", s.name, s.content, nowIso);
-		if (artifact.origin === "manual") return { skill: s, artifact };
-		return { skill: { ...s, content: artifact.content, body: parseSkillFile(artifact.content, s.filePath).body }, artifact };
-	};
-	let systemPromptText = DEFAULT_SYSTEM_PROMPT;
-	let plannerPromptText = DEFAULT_PLANNER_PROMPT;
-	/** Descriptions that replace a built-in tool's own: the rollout's candidate, else a promoted version. Empty for a normal run. */
-	const toolDescriptionOverrides = new Map<string, string>();
-	/** The `--skill` skill with the body this run uses. */
-	let runSkill: Skill | undefined = skill;
+	const artifactSource: ArtifactSource = { db, redact: deps.redact, rolloutCandidate };
 
 	const recorder = new Recorder({ db, runDir, runId, now, redact: deps.redact });
-	const runJson = (status: RunStatus, output: string, error: ErrorPayload | null): RunJson => ({
-		id: runId,
-		parentRunId: parent?.runId ?? null,
-		rootRunId,
-		instruction: request.instruction,
-		skill: request.skill ?? null,
-		status,
-		model: {
-			provider: active.resolved.provider,
-			id: active.resolved.id,
-			effort: active.resolved.effort,
-			source: active.resolved.source,
-			role: active.resolved.role,
-		},
-		startedAt,
-		endedAt: status === "running" ? null : now().toISOString(),
-		costUsd: ownCost + childCost,
-		costUnknown,
-		approvalCostUsd: approvalCost,
-		tokensIn,
-		tokensOut,
-		output,
-		error,
-		artifactSetId,
-		configSnapshotHash: deps.configHash,
-		workspace,
-		taskGraphs,
-		...(parent ? {} : { sessionId, turnIndex: request.turnIndex ?? null }),
-		...(scoreRows.length > 0 ? { scores: scoreRows } : {}),
-		escalations,
-		...(optimRunId ? { optimRunId } : {}),
-		...(workspaceFrom ? { workspaceFrom } : {}),
-	});
+	const runJson = (status: RunStatus, output: string, error: ErrorPayload | null): RunJson => {
+		const active = activeModel().resolved;
+		return {
+			id: runId,
+			parentRunId: parent?.runId ?? null,
+			rootRunId,
+			instruction: request.instruction,
+			skill: request.skill ?? null,
+			status,
+			model: { provider: active.provider, id: active.id, effort: active.effort, source: active.source, role: active.role },
+			startedAt,
+			endedAt: status === "running" ? null : now().toISOString(),
+			costUsd: cost.totalUsd,
+			costUnknown: cost.costUnknown,
+			approvalCostUsd: cost.approvalUsd,
+			tokensIn: cost.tokensIn,
+			tokensOut: cost.tokensOut,
+			output,
+			error,
+			artifactSetId,
+			configSnapshotHash: deps.configHash,
+			workspace,
+			taskGraphs,
+			...(parent ? {} : { sessionId, turnIndex: request.turnIndex ?? null }),
+			...(scoreRows.length > 0 ? { scores: scoreRows } : {}),
+			escalations: escalation?.count ?? 0,
+			...(optimRunId ? { optimRunId } : {}),
+			...(workspaceFrom ? { workspaceFrom } : {}),
+		};
+	};
 
 	// Setup up to and including the DB row. A failure here leaves no row, only a failed run.json.
+	let artifacts: RunArtifacts;
 	try {
 		if (!parent && sharedWorkspace) changeTracker = createChangeTracker(sharedWorkspace, runDir.changesDir, (s) => deps.redact(s));
 		// A session turn continues from the previous turn's files.
@@ -696,49 +574,16 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 		if (from && !parent && !sharedWorkspace && !rollout) {
 			workspaceFrom = { runId: from.runId, bytes: await runDir.copyIntoWorkspace(from, { signal: input.signal }) };
 		}
-
-		// Snapshot the exact artifacts this run uses.
-		const nowIso = now().toISOString();
-		const members: ArtifactSetMember[] = [];
-		/** Adds the version to the run's artifact set and writes the text the run uses into `artifacts/`. */
-		const snapshot = (artifact: ArtifactRow, content: string, relPath: string) => {
-			members.push({ kind: artifact.kind, name: artifact.name, artifactId: artifact.id, version: artifact.version });
-			runDir.writeArtifact(relPath, content);
-		};
-		const systemVersion = versionOf("system_prompt", "default", DEFAULT_SYSTEM_PROMPT, nowIso);
-		systemPromptText = textOf(systemVersion, DEFAULT_SYSTEM_PROMPT);
-		snapshot(systemVersion, systemPromptText, "system_prompt.md");
-		const plannerVersion = versionOf("planner_prompt", "default", DEFAULT_PLANNER_PROMPT, nowIso);
-		plannerPromptText = textOf(plannerVersion, DEFAULT_PLANNER_PROMPT);
-		snapshot(plannerVersion, plannerPromptText, "planner_prompt.md");
-		if (skill) {
-			const effective = effectiveSkill(skill, nowIso);
-			runSkill = effective.skill;
-			snapshot(effective.artifact, effective.skill.content, `skills/${skill.name}/SKILL.md`);
-		}
-		for (const toolName of Object.keys(builtinToolDescriptions())) {
-			const candidate = rolloutCandidate && rolloutCandidate.kind === "tool_description" && rolloutCandidate.name === toolName ? rolloutCandidate : undefined;
-			const version = candidate ?? getActiveArtifact(db, "tool_description", toolName);
-			// A manual version mirrors the built-in text, so only a promoted or candidate version changes what the agent sees.
-			if (!version || (version.origin === "manual" && !candidate)) continue;
-			snapshot(version, version.content, `tools/${toolName}.md`);
-			if (version.origin !== "manual") toolDescriptionOverrides.set(toolName, version.content);
-		}
-		if (skill && startPlaybook?.content.trim()) {
-			members.push({ kind: "playbook", name: skill.name, artifactId: startPlaybook.id, version: startPlaybook.version });
-			runDir.writeArtifact(`playbooks/${skill.name}.md`, startPlaybook.content);
-		}
-		const routerPolicy = loadRouterPolicy(db, config, nowIso, deps.redact);
-		policy = routerPolicy.policy;
-		members.push({ kind: "router_policy", name: routerPolicy.artifact.name, artifactId: routerPolicy.artifact.id, version: routerPolicy.artifact.version });
-		runDir.writeArtifact("router_policy.json", routerPolicy.artifact.content);
-		if (plan.specs.some((s) => s.kind === "llm_judge")) {
-			const judgeRubric = loadJudgeRubric(db, config, nowIso, deps.redact);
-			rubric = judgeRubric.rubric;
-			members.push({ kind: "judge_rubric", name: judgeRubric.artifact.name, artifactId: judgeRubric.artifact.id, version: judgeRubric.artifact.version });
-			runDir.writeArtifact("judge_rubric.md", judgeRubric.artifact.content);
-		}
-		artifactSetId = createArtifactSet(db, members, nowIso);
+		artifacts = snapshotArtifacts({
+			src: artifactSource,
+			config,
+			runDir,
+			skill,
+			startPlaybook,
+			judged: plan.specs.some((s) => s.kind === "llm_judge"),
+			nowIso: now().toISOString(),
+		});
+		artifactSetId = artifacts.artifactSetId;
 		runDir.writeArtifact("config.json", JSON.stringify(config, null, 2));
 
 		insertRun(db, {
@@ -786,18 +631,14 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			model: modelInfo(model, resolved),
 		};
 	}
+	const { policy } = artifacts;
 
 	// From here the DB row exists: every path below ends by writing a terminal status to run.json and the DB.
 	let status: RunStatus = "succeeded";
 	let error: ErrorPayload | null = null;
 	let output = "";
 	let runSpan: string | null = null;
-	let turnSpan: string | null = null;
-	let llmSpan: string | null = null;
-	/** When the open model call started, and how long its first output and first answer text took (null until seen). */
-	let llmStartedAt = 0;
-	let llmFirstChunkMs: number | null = null;
-	let llmFirstTextMs: number | null = null;
+	let trace: RunTrace | null = null;
 	let agent: Agent | null = null;
 	let budgetExceeded = false;
 	let seededCount = 0;
@@ -811,7 +652,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 		});
 		const rootSpan = runSpan;
 		runDir.writeRunJson(runJson("running", "", null));
-		deps.onEvent?.({
+		emit({
 			type: "run_start",
 			runId,
 			...(parent?.taskId ? { taskId: parent.taskId } : {}),
@@ -822,207 +663,102 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			effort: resolved.effort,
 		});
 
-		// System 1 -> System 2 escalation (spec §7.2).
-		const monitor = new TriggerMonitor(policy);
-		const blockedOnce = new Set<string>();
-		/** Estimated cost of one S2 request at the run's current context size; set once the agent exists. */
-		let s2RequestUsd: () => number = () => 0;
-		/** Why an escalation for `trigger` may not happen now, or null when it may. Reserved budget counts as spent. */
-		const currentBlock = (trigger?: EscalationTrigger): EscalationBlock | null => {
-			const perS2Request = s2RequestUsd();
-			return escalationBlock({
-				escalations,
-				maxEscalations: config.router.maxEscalations,
-				spentFraction: 1 - budget.remainingFraction(),
-				cutoff: config.budgets.escalationCutoff,
-				skillAllows: skill?.meta.escalate ?? true,
-				modelAllowed: isModelAllowed("s2", skill?.meta.modelAllowed ?? ["s1", "s2"], { s1: config.models.s1, s2: config.models.s2 }),
-				// judge_low only: when the escalation target is the model and effort the run already uses (S1 and S2 configured
-				// the same, or the run is already on S2), the continuation would re-run the same model on the judge's opinion
-				// alone. A failing deterministic scorer or self-check still gets its continuation.
-				sameModel:
-					trigger === "judge_low" &&
-					active.model.provider === escalationTarget.provider &&
-					active.model.id === escalationTarget.id &&
-					active.resolved.effort ===
-						env.registry.clampEffort(escalationTarget, resolved.effortSource === "user" ? resolved.effort : (config.models.s2.effort ?? resolved.effort)),
-				userPinned: resolved.source === "user",
-				// Unpriced S2 (estimate 0): the headroom check is skipped and the cutoff alone applies.
-				...(perS2Request > 0 ? { s2CallsAffordable: budget.remainingUsd() / perS2Request } : {}),
-			});
-		};
-		/**
-		 * Applies or records one escalation and returns its span when it took effect, else null. An applied end-of-run
-		 * escalation's span is left open for the caller, which finishes it once the continuation has run.
-		 */
-		const escalate = (signal: EscalationSignal, phase: "mid_run" | "end_of_run"): string | null => {
-			if (phase === "mid_run" && active.resolved.role === "s2") return null;
-			const from = `${active.model.provider}/${active.model.id}`;
-			const blockedBy = currentBlock(signal.trigger);
-			if (blockedBy) {
-				// A suppressed trigger is recorded once per reason, not on every tool error that re-fires it.
-				const key = `${signal.trigger}:${blockedBy}`;
-				if (blockedOnce.has(key)) return null;
-				blockedOnce.add(key);
-			} else {
-				const s2 = config.models.s2;
-				const userEffort = resolved.effortSource === "user";
-				const effort = env.registry.clampEffort(escalationTarget, userEffort ? resolved.effort : (s2.effort ?? resolved.effort));
-				active = {
-					model: escalationTarget,
-					resolved: { provider: escalationTarget.provider, id: escalationTarget.id, role: "s2", effort, source: "router", effortSource: userEffort ? "user" : "router" },
-				};
-				usedModels.set(`${escalationTarget.provider}/${escalationTarget.id}`, { provider: escalationTarget.provider, id: escalationTarget.id });
-				escalations++;
-			}
-			const to = `${active.model.provider}/${active.model.id}`;
-			const span = recorder.start({
-				kind: "escalation",
-				name: signal.trigger,
-				parentSpanId: rootSpan,
-				model: active.model.id,
-				provider: active.model.provider,
-				tier: active.resolved.role ?? "custom",
-				effort: active.resolved.effort,
-				modelSource: active.resolved.source,
-				attrs: {
-					trigger: signal.trigger,
-					reason: signal.reason,
-					phase,
-					applied: blockedBy === null,
-					blockedBy,
-					blockedReason: blockedBy ? ESCALATION_BLOCK_REASONS[blockedBy] : null,
-					from,
-					to,
-				},
-			});
-			if (blockedBy !== null || phase === "mid_run") recorder.finish(span, { status: "ok" });
-			deps.onEvent?.({
-				type: "escalation",
-				runId,
-				depth,
-				trigger: signal.trigger,
-				reason: deps.redact(signal.reason),
-				phase,
-				applied: blockedBy === null,
-				blockedBy,
-				model: to,
-				effort: active.resolved.effort,
-			});
-			logger.info(blockedBy ? "escalation suppressed" : "escalated to s2", {
-				trigger: signal.trigger,
-				reason: signal.reason,
-				blocked_by: blockedBy,
-				...(blockedBy ? { blocked_reason: ESCALATION_BLOCK_REASONS[blockedBy] } : {}),
-			});
-			return blockedBy === null ? span : null;
-		};
-
-		// Tools.
-		const toolSpans = new Map<string, string>();
-		const toolPayloadRefs = new Map<string, string>();
-		const baseTools: AgentTool<any>[] = [
-			...createBuiltinTools({
-				workspaceRoot: workspace,
-				holder: runId,
-				leases,
-				changeTracker: changeTracker ?? undefined,
-				bashTimeoutMs: config.tools.bashTimeoutMs,
-				nexoHome: deps.paths.home,
-				...(sharedWorkspace ? {} : { runWorkspace: runDir.workspaceDir }),
-				...(rollout ? {} : { wikiRoots: [deps.paths.homeRoot] }),
-				toolOutputsDir: runDir.toolOutputsDir,
-				// Large-output pointers in a session's history name files saved by earlier turns' runs.
-				earlierToolOutputsDirs: sessionId
-					? () => sessionRunDirs(db, sessionId).filter((dir) => dir !== runDir.root).map((dir) => join(dir, "tool_outputs"))
-					: undefined,
-			}),
-			createLoadSkillTool({
-				catalog: deps.skills,
-				// Records the version in use (sourced, promoted or the rollout's candidate) and serves its body.
-				resolve: (s) => effectiveSkill(s, now().toISOString()).skill,
-				onLoad: (s) => {
-					runDir.writeArtifact(`skills/${s.name}/SKILL.md`, s.content);
-					const hint = monitor.skillLoaded(s.name, s.meta.model);
-					if (hint) escalate(hint, "mid_run");
-				},
-				appendix: (s) => {
-					if (!memoryDeps) return "";
-					const playbook = activePlaybook(memoryDeps, s.name);
-					if (playbook) runDir.writeArtifact(`playbooks/${s.name}.md`, playbook.content);
-					return skillAppendix(memoryDeps, memoryContext, s.name);
-				},
-			}),
-		];
-		// web_search exists only when a search provider has a key; keys are read per run, so a key set mid-session applies to the next turn.
-		const webSearchTool = createWebSearchTool({
-			keys: Object.fromEntries(SEARCH_PROVIDER_IDS.map((id) => [id, deps.resolveApiKey?.(id)])) as Partial<Record<SearchProviderId, string>>,
-			count: config.tools.webSearch.count,
-			...(deps.fetch ? { fetch: deps.fetch } : {}),
-		});
-		if (webSearchTool) baseTools.push(webSearchTool);
-		// ask_user only where someone can answer: a root run (not a rollout) whose prompter is interactive and implements ask.
-		// Headless, eval and optimize runs never see it, so they cannot block waiting on a person.
-		if (depth === 0 && !rollout && deps.prompter.interactive && deps.prompter.ask) baseTools.push(createAskUserTool({ prompter: deps.prompter }));
-		const toolCtx: RunToolContext = {
+		// The run parts. Several are wired to each other through closures that run only once the agent exists (it is
+		// created last), so the order below is the order of construction, not of use.
+		const esc = new Escalation({
 			env,
-			runId,
-			rootRunId,
-			runDir,
-			depth,
-			budget,
-			leases,
-			sharedWorkspace,
-			changeTracker,
 			recorder,
-			toolSpanId: (id) => toolSpans.get(id) ?? null,
-			recordTaskGraph: (record) => taskGraphs.push(record),
-			addChildCost: (usd, unknown, approvalUsd = 0) => {
-				childCost += usd;
-				approvalCost += approvalUsd;
-				costUnknown ||= unknown;
-			},
-			sessionId,
-			optimRunId,
-			rolloutCandidate,
-			approvals,
-		};
-		for (const factory of extraToolFactories) baseTools.push(...factory(toolCtx));
+			rootSpan,
+			runId,
+			depth,
+			logger,
+			budget,
+			policy,
+			skill,
+			start: { model, resolved },
+			target: escalationTarget,
+			s2RequestUsd: () => (agent ? estimateRequestUsd(escalationTarget, requestChars(agent.state.messages, tools)) : 0),
+			emit,
+		});
+		escalation = esc;
+		const runTrace: RunTrace = new RunTrace({
+			recorder,
+			runDir,
+			runId,
+			depth,
+			rootSpan,
+			now,
+			redact: deps.redact,
+			active: () => esc.active,
+			charge: (callModel, msg) => cost.chargeCall(callModel, msg),
+			approvedBy: (toolCallId: string): string | undefined => gate.approvedBy(toolCallId),
+			emit,
+		});
+		trace = runTrace;
+
 		// Retrieval at run start (spec §8.3); the query embedding is charged to this run like any of its calls.
-		memoryDeps = {
+		const memoryDeps: ChargedCallDeps = {
 			env,
 			recorder,
 			parentSpanId: rootSpan,
 			budget,
 			signal: input.signal ?? new AbortController().signal,
-			charge: (usd, unknown) => {
-				recordSpend(db, rootRunId, usd, now(), sessionId, optimRunId);
-				ownCost += usd;
-				costUnknown ||= unknown;
-			},
+			charge: (usd, unknown) => cost.chargeSettled(usd, unknown),
 		};
 		// Retrieval starts before the MCP tools load, so the query embedding runs during that wait.
 		const retrieval = !input.memoryContext && !input.signal?.aborted ? retrieveRunMemories(memoryDeps, request.instruction, ["user", "global", ...(request.projectDir ? [projectScope(request.projectDir)] : []), ...(skill ? [`skill:${skill.name}`] : [])]) : null;
 		retrieval?.catch(() => undefined); // awaited below; a rejection while the MCP tools load is not unhandled
-		// Servers marked `deferred` start only when the agent attaches them, so their tool definitions stay out of runs that never use them.
-		const deferredMcp = deps.mcp ? Object.entries(config.mcp.servers).filter(([, server]) => server.deferred === true).map(([name]) => name) : [];
+
 		/** Tools of servers the agent attached during the current step; `prepareNextTurnWithContext` adds them to the run. */
 		const attachedMcpTools: AgentTool<any>[] = [];
-		if (deps.mcp) baseTools.push(...(await deps.mcp.tools(deferredMcp.length > 0 ? { except: deferredMcp } : undefined)));
-		if (deps.mcp && deferredMcp.length > 0) {
-			baseTools.push(
-				createAttachMcpTool({
-					hub: deps.mcp,
-					servers: deferredMcp,
-					onAttach: (added) =>
-						attachedMcpTools.push(...added.map((t) => withToolErrorCodes(toolDescriptionOverrides.has(t.name) ? { ...t, description: toolDescriptionOverrides.get(t.name) as string } : t))),
-				}),
-			);
-		}
-		const tools = baseTools
-			.filter((t) => !request.exploreOnly || EXPLORE_TOOLS.has(t.name))
-			.map((t) => (toolDescriptionOverrides.has(t.name) ? { ...t, description: toolDescriptionOverrides.get(t.name) as string } : t))
-			.map(withToolErrorCodes);
+		const tools = await buildRunTools({
+			env,
+			runId,
+			runDir,
+			depth,
+			workspace,
+			sharedWorkspace,
+			leases,
+			changeTracker,
+			sessionId,
+			rollout: rollout !== undefined,
+			exploreOnly: request.exploreOnly === true,
+			toolCtx: {
+				env,
+				runId,
+				rootRunId,
+				runDir,
+				depth,
+				budget,
+				leases,
+				sharedWorkspace,
+				changeTracker,
+				recorder,
+				toolSpanId: (id) => runTrace.toolSpanId(id),
+				recordTaskGraph: (record) => taskGraphs.push(record),
+				addChildCost: (usd, unknown, approvalUsd = 0) => cost.addChild(usd, unknown, approvalUsd),
+				sessionId,
+				optimRunId,
+				rolloutCandidate,
+				approvals,
+			},
+			extraToolFactories,
+			descriptionOverrides: artifacts.toolDescriptionOverrides,
+			loadSkill: {
+				// Records the version in use (sourced, promoted or the rollout's candidate) and serves its body.
+				resolve: (s) => effectiveSkill(artifactSource, s, now().toISOString()).skill,
+				onLoad: (s) => {
+					runDir.writeArtifact(`skills/${s.name}/SKILL.md`, s.content);
+					esc.onSkillLoaded(s);
+				},
+				appendix: (s) => {
+					const playbook = activePlaybook(memoryDeps, s.name);
+					if (playbook) runDir.writeArtifact(`playbooks/${s.name}.md`, playbook.content);
+					return skillAppendix(memoryDeps, memoryContext, s.name);
+				},
+			},
+			onMcpAttach: (added) => attachedMcpTools.push(...added),
+		});
 
 		if (input.memoryContext) {
 			// load_skill adds to `ids`, so the run works on its own copy.
@@ -1034,9 +770,10 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 		// The run directory keeps the memories the run started with (spec §5.1 `context/`).
 		if (memoryContext.block) runDir.writeContext("memories.md", memoryContext.block);
 
+		const runSkill = artifacts.skill;
 		const systemPrompt = renderSystemPrompt({
-			systemPrompt: systemPromptText,
-			plannerPrompt: tools.some((t) => t.name === "spawn") ? plannerPromptText : null,
+			systemPrompt: artifacts.systemPrompt,
+			plannerPrompt: tools.some((t) => t.name === "spawn") ? artifacts.plannerPrompt : null,
 			webSearch: tools.some((t) => t.name === "web_search"),
 			workspace,
 			...(rollout ? {} : { wikisDir: deps.paths.homeRoot }),
@@ -1054,128 +791,61 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			systemPrompt.length +
 			JSON.stringify(requestTools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }))).length +
 			estimatePromptChars(messages.filter((m) => m.role !== "system"));
-
-		const overrides = config.pricingOverrides;
-
-		/** Charges one priced call to this run: its budget, its own cost, its token totals and the spend ledger. */
-		const chargeCall = (callModel: Model<Api>, msg: AssistantMessage) => {
-			const priced = priceUsage(callModel, msg.usage, overrides);
-			budget.charge(priced.costUsd);
-			recordSpend(db, rootRunId, priced.costUsd, now(), sessionId, optimRunId);
-			ownCost += priced.costUsd;
-			costUnknown ||= priced.costUnknown;
-			tokensIn += msg.usage.input + msg.usage.cacheRead + msg.usage.cacheWrite;
-			tokensOut += msg.usage.output;
-			deps.onEvent?.({
-				type: "llm_end",
-				runId,
-				depth,
-				costUsd: priced.costUsd,
-				costUnknown: priced.costUnknown,
-				tokensIn: msg.usage.input + msg.usage.cacheRead + msg.usage.cacheWrite,
-				tokensOut: msg.usage.output,
-			});
-			return priced;
-		};
-
-		const summarize = async (req: { system: string; text: string }): Promise<string> => {
-			const role = config.models.s1;
-			const summaryModel = env.registry.get(role.provider, role.id);
-			const effort = env.registry.clampEffort(summaryModel, role.effort ?? "off");
-			const estimate = estimateCallCostUsd(summaryModel, overrides, req.system.length + req.text.length, config.budgets.estimateOutputTokens);
-			if (!budget.canAfford(estimate)) {
-				throw new NexoError({
-					code: "BUDGET_EXCEEDED",
-					message: `The run budget cannot cover the compaction call (estimated $${estimate.toFixed(4)}, $${budget.remainingUsd().toFixed(4)} left)`,
-					hint: budgetExhaustedError(budget, input.budgetLimit ?? "run", sessionId !== null && !parent).hint,
-				});
-			}
-			const span = recorder.start({
-				kind: "compaction",
-				name: summaryModel.id,
-				parentSpanId: rootSpan,
-				model: summaryModel.id,
-				provider: summaryModel.provider,
-				tier: "s1",
-				effort,
-				modelSource: "default",
-			});
-			deps.onEvent?.({ type: "compaction_start", runId, depth });
-			let costUsd = 0;
-			let ok = false;
-			try {
-				const context = normalizeContext({ systemPrompt: req.system, messages: [{ role: "user", content: req.text, timestamp: now().getTime() }] });
-				const stream = await env.streamFn(summaryModel, context, { reasoning: effort === "off" ? undefined : effort, signal: input.signal });
-				const msg = await stream.result();
-				const priced = chargeCall(summaryModel, msg);
-				costUsd = priced.costUsd;
-				const summary = assistantText(msg);
-				const failed = msg.stopReason === "error" || msg.stopReason === "aborted";
-				recorder.finish(span, {
-					status: failed ? "error" : "ok",
-					tokensIn: msg.usage.input,
-					tokensOut: msg.usage.output,
-					cacheRead: msg.usage.cacheRead,
-					cacheWrite: msg.usage.cacheWrite,
-					costUsd: priced.costUsd,
-					costUnknown: priced.costUnknown,
-					attrs: { stopReason: msg.stopReason, errorMessage: msg.errorMessage, summary: deps.redact(summary) },
-				});
-				if (msg.stopReason === "aborted") throw new NexoError({ code: "INTERNAL", message: "The compaction call was aborted" });
-				if (failed) throw classifyProviderError(msg.errorMessage ?? "Provider error");
-				ok = true;
-				return summary;
-			} catch (caught) {
-				if (recorder.get(span)?.status === "running") recorder.finish(span, { status: "error", attrs: { error: deps.redact(toErrorPayload(caught)) } });
-				throw caught;
-			} finally {
-				deps.onEvent?.({ type: "compaction_end", runId, depth, ok, costUsd });
-			}
-		};
+		const estimateRequestUsd = (target: Model<Api>, chars: number): number =>
+			estimateCallCostUsd(target, config.pricingOverrides, chars, config.budgets.estimateOutputTokens);
 
 		let history: Message[] = (request.history ?? []).filter((m) => m.role !== "system");
 		if (request.prepareHistory && !input.signal?.aborted) {
 			const tokensFor = (messages: readonly Message[]) =>
 				Math.ceil(requestChars([...messages, { role: "user", content: request.instruction, timestamp: 0 }], tools) / 4);
+			const summarize = (req: { system: string; text: string }) =>
+				compactionCall(
+					{ env, recorder, rootSpan, runId, depth, budget, charge: (m, msg) => cost.chargeCall(m, msg), budgetHint: () => budgetError().hint, emit, signal: input.signal },
+					req,
+				);
 			history = (await request.prepareHistory({ history, model, estimateTokens: tokensFor, summarize, signal: input.signal })).filter(
 				(m) => m.role !== "system",
 			);
 		}
 
-		const approvedBy = new Map<string, string>();
-		let classify: ReturnType<typeof createApprovalClassifier> | null = null;
-		/** Tool calls whose `beforeToolCall` has begun, and approver verdicts started ahead of theirs, by tool call id. */
-		const startedCalls = new Set<string>();
-		const earlyVerdicts = new Map<string, { signature: string; verdict: Promise<ApprovalVerdict> }>();
-		/**
-		 * pi authorizes the tool calls of one assistant message one after another, so a message with several calls would
-		 * wait for one approver call per tool in sequence. While the first is being authorized, the approver is started
-		 * for the rest that will need it; each call's own authorization then picks its verdict up. Policy, session rules
-		 * and the loop guards still run per call, in order, and a verdict nobody collects is only a wasted approver call.
-		 */
-		const prefetchApprovals = (message: AssistantMessage, signal?: AbortSignal): void => {
-			const classifier = classify;
-			if (!classifier || !approvals || approvals.allowAll) return;
-			const rules = approvals.sessionRules();
-			for (const block of message.content) {
-				if (earlyVerdicts.size >= APPROVAL_PREFETCH_MAX) return;
-				if (block.type !== "toolCall" || startedCalls.has(block.id) || earlyVerdicts.has(block.id)) continue;
-				const args: unknown = block.arguments;
-				if (env.policy.decide(block.name, args).action !== "ask") continue;
-				if (rules.some((rule) => matchesSessionRule(rule, block.name, args))) continue;
-				const command = block.name === "bash" && typeof block.arguments.command === "string" ? block.arguments.command : null;
-				if (command !== null && isReadOnlyCommand(command)) continue;
-				if (command !== null && bashSegments(env.policy.decide, command, rules, true)?.pending.length === 0) continue;
-				earlyVerdicts.set(block.id, { signature: `${block.name}:${stableJson(args)}`, verdict: classifier(block.name, args, block.id, signal) });
-			}
-		};
-		let lastTrimCleared = 0;
-		/** completedCalls when the tool-call cap was first passed; tool calls from a later model reply end the run. */
-		let loopCapWarnedAt: number | null = null;
-		let loopLimitHit = false;
-		let toolCallCount = 0;
-		let lastCallSignature = "";
-		let repeatCount = 0;
+		// The approver treats the git repository the session was launched in like the workspace (git can revert changes there).
+		const approverProject = approvals?.auto && request.projectDir ? gitProjectRoot(request.projectDir) : null;
+		const classify: ApprovalClassify | null = approvals?.auto
+			? createApprovalClassifier({
+					env,
+					recorder,
+					// Approver calls are audited, not budgeted: they reserve from an unlimited budget and never touch the run's
+					// budget, cost or spend ledgers (so a turn cannot run out of budget because of its approvals).
+					budget: new RunBudget(Number.MAX_SAFE_INTEGER),
+					charge: (callModel, msg) => cost.chargeApproval(callModel, msg),
+					parentSpanId: (toolCallId: string): string => runTrace.spanFor(toolCallId),
+					context: () => ({
+						request: approvals.userRequest,
+						...(depth > 0 ? { task: request.instruction } : {}),
+						recent: (agent?.state.messages ?? []).filter((m) => m.role !== "system") as Message[],
+						...(approverProject ? { project: approverProject } : {}),
+						workspace,
+						...(depth > 0 ? { label: `subagent ${runId.slice(-6)}` } : {}),
+					}),
+				})
+			: null;
+		const gate: ApprovalGate = new ApprovalGate({
+			env,
+			approvals,
+			classify,
+			...(depth > 0 ? { label: `subagent ${runId.slice(-6)}` } : {}),
+			onAutoApproved: ({ toolCallId, toolName, reason }) => emit({ type: "approval", runId, depth, toolCallId, toolName, reason: deps.redact(reason) }),
+		});
+		const loopGuard = new LoopGuard(config.loop);
+		const shaper = new ContextShaper({
+			estimateTokens: (messages) => Math.ceil(requestChars(messages, tools) / 4),
+			compactAt: config.session.compactAt,
+			target: () => esc.active.model,
+			budget,
+			onTrim: (trim) => emit({ type: "context_trim", runId, depth, ...trim }),
+		});
+		const steering = new Steering((text) => emit({ type: "steer_injected", runId, depth, text: deps.redact(text) }));
+
 		const runAgent: Agent = new Agent({
 			streamFn: env.streamFn,
 			initialState: { systemPrompt, model, thinkingLevel: resolved.effort, tools, messages: history },
@@ -1188,274 +858,41 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 				runAgent.state.tools = [...runAgent.state.tools, ...added];
 				return { context: { ...turn.context, tools: [...(turn.context.tools ?? []), ...added] } };
 			},
+			// Stops the run when the budget cannot cover the next request, and sends it to S2 after an escalation.
 			prepareRequest: async ({ context, model: requestModel }) => {
-				const target = active.model;
-				const chars = requestChars(context.messages, context.tools ?? tools);
-				const estimate = estimateCallCostUsd(target, overrides, chars, config.budgets.estimateOutputTokens);
-				if (!budget.canAfford(estimate)) {
+				if (!budget.canAfford(estimateRequestUsd(esc.active.model, requestChars(context.messages, context.tools ?? tools)))) {
 					budgetExceeded = true;
 					runAgent.abort();
 				}
-				if (requestModel.provider === target.provider && requestModel.id === target.id) return undefined;
-				return { model: target, thinkingLevel: active.resolved.effort };
+				return esc.requestOverride(requestModel);
 			},
-			transformContext: async (messages) => {
-				// Mid-turn relief: compaction runs only before a turn's first request, so a long tool-heavy turn clears old tool outputs instead.
-				let current = messages;
-				const tokens = Math.ceil(requestChars(current, tools) / 4);
-				if (tokens > config.session.compactAt * active.model.contextWindow) {
-					const trimmed = clearOldToolResults(current, 4);
-					if (trimmed.cleared > lastTrimCleared) {
-						const after = Math.ceil(requestChars(trimmed.messages, tools) / 4);
-						deps.onEvent?.({ type: "context_trim", runId, depth, cleared: trimmed.cleared, tokensBefore: tokens, tokensAfter: after });
-					}
-					lastTrimCleared = Math.max(lastTrimCleared, trimmed.cleared);
-					current = trimmed.messages;
-				}
-				current = limitImages(current).messages;
-				current = foreignToolCallsAsText(current, active.model);
-				const note = lowBudgetLine(budget);
-				return note ? withBudgetLine(current, note) : current;
-			},
+			transformContext: async (messages) => shaper.shape(messages),
+			// The gates in order; the first that blocks decides. The budget and the loop guard cost nothing, so they run before
+			// the approver or the user is asked.
 			beforeToolCall: async ({ toolCall, args, assistantMessage }, signal) => {
-				startedCalls.add(toolCall.id);
+				// First, so a call blocked below is never given a prefetched approver verdict.
+				gate.noteStarted(toolCall.id);
 				if (budget.isExhausted()) {
 					budgetExceeded = true;
 					return { block: true, reason: "BUDGET_EXCEEDED: the run budget is exhausted", terminate: true };
 				}
-				const { maxToolCalls, repeatLimit } = config.loop;
-				toolCallCount++;
-				if (maxToolCalls > 0 && toolCallCount > maxToolCalls) {
-					if (loopCapWarnedAt !== null && completedCalls !== loopCapWarnedAt) {
-						loopLimitHit = true;
-						return { block: true, reason: `LOOP_LIMIT: the run kept calling tools after passing loop.maxToolCalls (${maxToolCalls}); it ends here.`, terminate: true };
-					}
-					if (loopCapWarnedAt === null) {
-						loopCapWarnedAt = completedCalls;
-						deps.onEvent?.({ type: "loop_guard", runId, depth, toolCallId: toolCall.id, toolName: toolCall.name, kind: "max_tool_calls", count: toolCallCount - 1, limit: maxToolCalls });
-					}
-					return { block: true, reason: `LOOP_LIMIT: this run made ${maxToolCalls} tool calls (loop.maxToolCalls). Do not call more tools: reply now with what you have done, what you verified and what remains.` };
+				const loop = loopGuard.check(toolCall.name, args, runTrace.completedCalls);
+				if (loop) {
+					if (loop.event) emit({ type: "loop_guard", runId, depth, toolCallId: toolCall.id, toolName: toolCall.name, ...loop.event });
+					return { block: true, reason: loop.reason, ...(loop.terminate ? { terminate: true } : {}) };
 				}
-				const signature = `${toolCall.name}:${stableJson(args)}`;
-				repeatCount = signature === lastCallSignature ? repeatCount + 1 : 1;
-				lastCallSignature = signature;
-				if (repeatLimit > 0 && repeatCount > repeatLimit) {
-					deps.onEvent?.({ type: "loop_guard", runId, depth, toolCallId: toolCall.id, toolName: toolCall.name, kind: "repeat", count: repeatCount, limit: repeatLimit });
-					return { block: true, reason: `LOOP_REPEAT: ${toolCall.name} was called ${repeatCount} times in a row with identical arguments (loop.repeatLimit ${repeatLimit}). Change your approach or report the blocker.` };
-				}
-				const classifier = classify;
-				prefetchApprovals(assistantMessage, signal);
-				const auth = await env.policy.authorize(
-					deps.prompter,
-					toolCall.name,
-					args,
-					signal,
-					depth > 0 ? `subagent ${runId.slice(-6)}` : undefined,
-					approvals
-						? {
-								sessionRules: approvals.sessionRules,
-								...(approvals.addSessionRule ? { addSessionRule: approvals.addSessionRule } : {}),
-								...(classifier
-									? {
-											classify: (name: string, a: unknown, s?: AbortSignal) => {
-												const early = earlyVerdicts.get(toolCall.id);
-												earlyVerdicts.delete(toolCall.id);
-												// Only for the arguments it judged: validation may have changed them since.
-												return early && early.signature === `${name}:${stableJson(a)}` ? early.verdict : classifier(name, a, toolCall.id, s);
-											},
-										}
-									: {}),
-								allowAll: approvals.allowAll,
-							}
-						: undefined,
-				);
-				if (!auth.allowed) return { block: true, reason: toolErrorText(auth.error) };
-				approvedBy.set(toolCall.id, auth.by);
-				if (auth.by === "auto" || auth.by === "allow_all") deps.onEvent?.({ type: "approval", runId, depth, toolCallId: toolCall.id, toolName: toolCall.name, reason: deps.redact(auth.reason ?? "") });
-				return undefined;
+				return gate.authorize({ toolCall, args, assistantMessage }, signal);
 			},
-			afterToolCall: async ({ toolCall, result }) => {
-				const text = contentText(result.content);
-				const spanId = toolSpans.get(toolCall.id);
-				if (text.length <= TOOL_RESULT_INLINE_LIMIT || !spanId) return undefined;
-				const payloadRef = runDir.writeToolOutput(spanId, text);
-				toolPayloadRefs.set(toolCall.id, payloadRef);
-				const pointer = `${TOOL_OUTPUT_PREFIX}${payloadRef.slice("tool_outputs/".length)}`;
-				const nonText = result.content.filter((block) => block.type !== "text");
-				return { content: [{ type: "text", text: toolOutputExcerpt(text, pointer) }, ...nonText] };
-			},
+			afterToolCall: async (ctx) => runTrace.afterToolCall(ctx),
 		});
-		if (approvals?.auto) {
-			// The approver treats the git repository the session was launched in like the workspace (git can revert changes there).
-			const approverProject = request.projectDir ? gitProjectRoot(request.projectDir) : null;
-			classify = createApprovalClassifier({
-				env,
-				recorder,
-				// Approver calls are audited, not budgeted: they reserve from an unlimited budget and never touch the run's
-				// budget, cost or spend ledgers (so a turn cannot run out of budget because of its approvals).
-				budget: new RunBudget(Number.MAX_SAFE_INTEGER),
-				charge: (callModel, msg) => {
-					const priced = priceUsage(callModel, msg.usage, overrides);
-					approvalCost += priced.costUsd;
-					return priced;
-				},
-				parentSpanId: (toolCallId) => toolSpans.get(toolCallId) ?? turnSpan ?? rootSpan,
-				context: () => ({
-					request: approvals.userRequest,
-					...(depth > 0 ? { task: request.instruction } : {}),
-					recent: runAgent.state.messages.filter((m) => m.role !== "system") as Message[],
-					...(approverProject ? { project: approverProject } : {}),
-					workspace,
-					...(depth > 0 ? { label: `subagent ${runId.slice(-6)}` } : {}),
-				}),
-			});
-		}
-		s2RequestUsd = () => estimateCallCostUsd(escalationTarget, overrides, requestChars(runAgent.state.messages, tools), config.budgets.estimateOutputTokens);
 		agent = runAgent;
 		seededCount = runAgent.state.messages.length;
-
-		// Steered texts in the order they were queued; the agent takes them one at a time between steps.
-		const pendingSteer: string[] = [];
-		let sawPrompt = false;
-		request.onSteeringReady?.({
-			steer: (text, images) => {
-				pendingSteer.push(text);
-				runAgent.steer({ role: "user", content: [{ type: "text", text }, ...(images ?? [])], timestamp: Date.now() } as AgentMessage);
-			},
-			clear: () => {
-				pendingSteer.length = 0;
-				runAgent.clearSteeringQueue();
-			},
-		});
-
-		let turnIndex = 0;
+		request.onSteeringReady?.(steering.control(runAgent));
+		// Steering sees a user message before the trace; escalation reacts after the trace recorded the call or turn.
 		runAgent.subscribe((event: AgentEvent) => {
-			switch (event.type) {
-				case "turn_start":
-					turnSpan = recorder.start({ kind: "turn", name: `turn ${++turnIndex}`, parentSpanId: rootSpan });
-					break;
-				case "message_start":
-					// The first user message is the instruction; later ones are steered messages being injected.
-					if (event.message.role === "user") {
-						if (!sawPrompt) sawPrompt = true;
-						else {
-							const text = pendingSteer.shift();
-							if (text !== undefined) {
-								steered.push(text);
-								deps.onEvent?.({ type: "steer_injected", runId, depth, text: deps.redact(text) });
-							}
-						}
-					}
-					if (event.message.role === "assistant") {
-						if (llmSpan) recorder.finish(llmSpan, { status: "error", attrs: { reason: "superseded by a new assistant message" } });
-						llmStartedAt = now().getTime();
-						llmFirstChunkMs = null;
-						llmFirstTextMs = null;
-						llmSpan = recorder.start({
-							kind: "llm_call",
-							name: active.model.id,
-							parentSpanId: turnSpan ?? rootSpan,
-							model: active.model.id,
-							provider: active.model.provider,
-							tier: active.resolved.role ?? "custom",
-							effort: active.resolved.effort,
-							modelSource: active.resolved.source,
-						});
-					}
-					break;
-				case "message_update": {
-					const kind = event.assistantMessageEvent.type;
-					if (kind === "text_delta" || kind === "thinking_delta" || kind === "toolcall_delta") llmFirstChunkMs ??= now().getTime() - llmStartedAt;
-					if (event.assistantMessageEvent.type === "thinking_delta" && event.assistantMessageEvent.delta) deps.onEvent?.({ type: "thinking_delta", runId, depth, delta: event.assistantMessageEvent.delta });
-					if (event.assistantMessageEvent.type === "text_delta") {
-						llmFirstTextMs ??= now().getTime() - llmStartedAt;
-						deps.onEvent?.({ type: "text_delta", runId, depth, delta: event.assistantMessageEvent.delta });
-					}
-					break;
-				}
-				case "message_end": {
-					if (event.message.role !== "assistant" || !llmSpan) break;
-					const msg = event.message as AssistantMessage;
-					if (msg.stopReason !== "error" && msg.stopReason !== "aborted") completedCalls++;
-					const priced = chargeCall(active.model, msg);
-					const content = deps.redact(recordedContent(msg));
-					const contentJson = JSON.stringify(content);
-					const contentRef = contentJson.length > TOOL_RESULT_INLINE_LIMIT ? runDir.writeToolOutput(llmSpan, contentJson) : null;
-					recorder.finish(llmSpan, {
-						status: msg.stopReason === "error" || msg.stopReason === "aborted" ? "error" : "ok",
-						tokensIn: msg.usage.input,
-						tokensOut: msg.usage.output,
-						cacheRead: msg.usage.cacheRead,
-						cacheWrite: msg.usage.cacheWrite,
-						costUsd: priced.costUsd,
-						costUnknown: priced.costUnknown,
-						payloadRef: contentRef,
-						attrs: {
-							stopReason: msg.stopReason,
-							errorMessage: msg.errorMessage,
-							responseModel: msg.responseModel,
-							// Time to the first streamed output (thinking included) and to the first answer text; absent when nothing streamed.
-							firstChunkMs: llmFirstChunkMs ?? undefined,
-							firstTextMs: llmFirstTextMs ?? undefined,
-							content: contentRef ? undefined : content,
-						},
-					});
-					llmSpan = null;
-					break;
-				}
-				case "tool_execution_start": {
-					const kind = event.toolName === "load_skill" ? "skill_load" : "tool_call";
-					toolSpans.set(event.toolCallId, recorder.start({ kind, name: event.toolName, parentSpanId: turnSpan ?? rootSpan, attrs: { args: deps.redact(event.args) } }));
-					deps.onEvent?.({ type: "tool_start", runId, depth, toolName: event.toolName, toolCallId: event.toolCallId, args: deps.redact(event.args) });
-					break;
-				}
-				case "tool_execution_end": {
-					const text = contentText((event.result as { content?: unknown } | undefined)?.content);
-					const output = deps.redact(text);
-					deps.onEvent?.({
-						type: "tool_end",
-						runId,
-						depth,
-						toolName: event.toolName,
-						toolCallId: event.toolCallId,
-						isError: event.isError,
-						durationMs: event.durationMs ?? 0,
-						preview: output.slice(0, TOOL_END_PREVIEW_CHARS),
-						output,
-					});
-					const spanId = toolSpans.get(event.toolCallId);
-					if (spanId) {
-						const payloadRef = toolPayloadRefs.get(event.toolCallId) ?? null;
-						recorder.finish(spanId, {
-							status: event.isError ? "error" : "ok",
-							payloadRef,
-							attrs: {
-								durationMs: event.durationMs,
-								result: payloadRef ? undefined : output,
-								approvedBy: approvedBy.get(event.toolCallId),
-								...imagesAttr(runDir, `tool_outputs/${spanId}-image`, (event.result as { content?: unknown } | undefined)?.content),
-							},
-						});
-					}
-					const failures = monitor.toolResult(event.isError);
-					if (failures) escalate(failures, "mid_run");
-					break;
-				}
-				case "turn_end": {
-					if (turnSpan) recorder.finish(turnSpan, { status: "ok" });
-					turnSpan = null;
-					const calls = event.message.role === "assistant" ? (event.message as AssistantMessage).content : [];
-					const argsOf = (id: string) => {
-						const call = calls.find((b) => b.type === "toolCall" && b.id === id);
-						return JSON.stringify(call?.type === "toolCall" ? call.arguments : null);
-					};
-					const stagnation = monitor.turnEnd(event.toolResults.map((r) => `${r.toolName}\u0000${argsOf(r.toolCallId)}\u0000${contentText(r.content)}`));
-					if (stagnation) escalate(stagnation, "mid_run");
-					break;
-				}
-				default:
-					break;
-			}
+			steering.onAgentEvent(event);
+			runTrace.onAgentEvent(event);
+			esc.onAgentEvent(event);
 		});
 
 		/** Sends one prompt (the instruction, or a continuation), retries retryable provider errors, and sets status and output. */
@@ -1465,19 +902,19 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			let attempt = 0;
 			let waitedMs = 0;
 			let formatFailures = 0;
-			let succeededCalls = completedCalls;
+			let succeededCalls = runTrace.completedCalls;
 			for (;;) {
 				const last = lastAssistant(runAgent.state.messages);
 				if (!last || last.stopReason !== "error" || isContextOverflow(last) || !isRetryableProviderMessage(last)) break;
-				if (completedCalls !== succeededCalls) {
+				if (runTrace.completedCalls !== succeededCalls) {
 					attempt = 0;
 					waitedMs = 0;
 					formatFailures = 0;
-					succeededCalls = completedCalls;
+					succeededCalls = runTrace.completedCalls;
 				}
 				if (isFormatFailure(last) && ++formatFailures > FORMAT_RETRIES) break;
 				attempt++;
-				const providerCfg = config.providers[active.model.provider] ?? {};
+				const providerCfg = config.providers[esc.active.model.provider] ?? {};
 				if (input.signal?.aborted || budgetExceeded) break;
 				const delay = providerRetryDelayMs(attempt, last.errorMessage ?? "", providerCfg);
 				if (!withinRetryLimits(attempt, waitedMs + delay, providerCfg)) break;
@@ -1492,8 +929,8 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			output = assistantText(last);
 			if (budgetExceeded) {
 				status = "budget_exceeded";
-				error = budgetExhaustedError(budget, input.budgetLimit ?? "run", sessionId !== null && !parent).toPayload();
-			} else if (loopLimitHit) {
+				error = budgetError().toPayload();
+			} else if (loopGuard.limitHit) {
 				status = "failed";
 				error = new NexoError({
 					code: "LOOP_LIMIT",
@@ -1527,23 +964,24 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 					recorder,
 					runSpanId: rootSpan,
 					budget,
-					charge: chargeCall,
-					rubric,
-					generators: () => [...usedModels.values()],
+					charge: (callModel, msg) => cost.chargeCall(callModel, msg),
+					rubric: artifacts.rubric,
+					generators: () => esc.generators(),
 					signal: input.signal,
 				};
 				for (let round = 0; status === "succeeded" && !input.signal?.aborted; round++) {
 					const scoreInput = {
 						runId,
-						instruction: scoredInstruction(request.instruction, steered),
+						instruction: scoredInstruction(request.instruction, steering.injected),
 						finalOutput: output,
 						runDir: runDir.root,
 						workspace,
 						trajectory: summarizeSpans(listSpans(db, runId)),
 						...(rollout?.reference ? { reference: rollout.reference } : {}),
 					};
+					const active = esc.active;
 					// The self-check only feeds escalation, so it is skipped when an escalation could not happen anyway.
-					const selfCheck = selfCheckOn && !optimRunId && currentBlock() === null ? await runSelfCheck(scoring, active.model, active.resolved.effort, active.resolved.role ?? "custom", scoreInput) : null;
+					const selfCheck = selfCheckOn && !optimRunId && esc.block() === null ? await runSelfCheck(scoring, active.model, active.resolved.effort, active.resolved.role ?? "custom", scoreInput) : null;
 					latestScores = await runScoringRound(scoring, plan, scoreInput, round);
 					scoreRows.push(...latestScores);
 					const judge = latestScores.find((r) => r.scorerType === "llm_judge" && r.status === "ok");
@@ -1558,8 +996,8 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 					const combined: EscalationSignal = { trigger: first.trigger, reason: signals.map((x) => x.reason).join("; ") };
 					// A continuation that fails or runs out of budget keeps the answer that was scored, and the model that wrote it;
 					// an abort still aborts the run.
-					const before: { output: string; status: RunStatus; error: ErrorPayload | null; active: typeof active } = { output, status, error, active };
-					const escalationSpan = escalate(combined, "end_of_run");
+					const before: { output: string; status: RunStatus; error: ErrorPayload | null; active: ActiveModel } = { output, status, error, active: esc.active };
+					const escalationSpan = esc.escalate(combined, "end_of_run");
 					if (!escalationSpan) break;
 					let continuationError: ErrorPayload | null = null;
 					try {
@@ -1573,17 +1011,17 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 							output = before.output;
 							status = before.status;
 							error = before.error;
-							active = before.active;
+							esc.restore(before.active);
 							budgetExceeded = false;
 							continuationFailure = continuationError;
-							deps.onEvent?.({
+							emit({
 								type: "escalation_failed",
 								runId,
 								depth,
 								trigger: combined.trigger,
 								error: { code: continuationError.code, message: continuationError.message },
-								model: `${active.model.provider}/${active.model.id}`,
-								effort: active.resolved.effort,
+								model: `${esc.active.model.provider}/${esc.active.model.id}`,
+								effort: esc.active.resolved.effort,
 							});
 						}
 					} finally {
@@ -1610,7 +1048,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 	}
 
 	const safeError = error ? deps.redact(error) : null;
-	const totalCost = ownCost + childCost;
+	const totalCost = cost.totalUsd;
 	const attempt = (what: string, fn: () => void) => {
 		try {
 			fn();
@@ -1623,27 +1061,28 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 		attempt("change tracking", () => tracker.finalize());
 	}
 	const spanStatus = status === "succeeded" ? "ok" : "error";
-	for (const open of [llmSpan, turnSpan]) {
-		if (open) attempt("closing open span", () => recorder.finish(open, { status: "error", attrs: { reason: `run ended: ${status}` } }));
+	for (const open of trace?.openSpans() ?? []) {
+		attempt("closing open span", () => recorder.finish(open, { status: "error", attrs: { reason: `run ended: ${status}` } }));
 	}
 	if (runSpan) {
 		const span = runSpan;
 		attempt("finishing run span", () => recorder.finish(span, { status: spanStatus, costUsd: 0, attrs: { status, totalCostUsd: totalCost } }));
 	}
 	const finalJson = runJson(status, output, safeError);
+	const final = activeModel();
 	attempt("writing run.json", () => runDir.writeRunJson(finalJson));
 	attempt("updating run row", () =>
 		updateRun(db, runId, {
 			status,
 			endedAt: finalJson.endedAt,
 			costUsd: totalCost,
-			costUnknown,
-			tokensIn,
-			tokensOut,
+			costUnknown: cost.costUnknown,
+			tokensIn: cost.tokensIn,
+			tokensOut: cost.tokensOut,
 			error: safeError,
-			modelFinal: `${active.resolved.provider}/${active.resolved.id}`,
-			tierFinal: active.resolved.role,
-			escalations,
+			modelFinal: `${final.resolved.provider}/${final.resolved.id}`,
+			tierFinal: final.resolved.role,
+			escalations: escalation?.count ?? 0,
 		}),
 	);
 	// Online learning (spec §7.1 step 6, §8.1): a root run that was not interrupted gets a reflect job; it runs later, in a
@@ -1651,8 +1090,8 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 	if (!parent && !optimRunId && config.learning.enabled && status !== "aborted") {
 		attempt("enqueueing the learn job", () => enqueueLearnJob(db, { runId, trigger: "run_end" }, now().toISOString()));
 	}
-	attempt("run_end event", () => deps.onEvent?.({ type: "run_end", runId, depth, status, costUsd: totalCost, ...(error ? { error: { code: error.code, message: deps.redact(error.message) } } : {}) }));
-	logger.info("run finished", { status, cost_usd: totalCost, approval_cost_usd: approvalCost });
+	attempt("run_end event", () => emit({ type: "run_end", runId, depth, status, costUsd: totalCost, ...(error ? { error: { code: error.code, message: deps.redact(error.message) } } : {}) }));
+	logger.info("run finished", { status, cost_usd: totalCost, approval_cost_usd: cost.approvalUsd });
 	const messages = agent ? newMessages(agent.state.messages, seededCount) : [];
 	return {
 		trajectoryId: runId,
@@ -1660,13 +1099,13 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 		status,
 		output,
 		costUsd: totalCost,
-		costUnknown,
-		approvalCostUsd: approvalCost,
+		costUnknown: cost.costUnknown,
+		approvalCostUsd: cost.approvalUsd,
 		...(safeError ? { error: safeError } : {}),
 		messages,
-		model: modelInfo(active.model, active.resolved),
+		model: modelInfo(final.model, final.resolved),
 		...(scoreRows.length > 0 ? { scores: latestScores } : {}),
-		escalations,
+		escalations: escalation?.count ?? 0,
 		...(continuationFailure ? { continuationError: continuationFailure } : {}),
 	};
 }
@@ -1678,26 +1117,4 @@ function modelInfo(model: Model<Api>, resolved: ResolvedModel): RunModelInfo {
 /** The pi messages appended after the seeded system prompt and history, without system messages. */
 function newMessages(messages: readonly AgentMessage[], seededCount: number): Message[] {
 	return messages.slice(seededCount).filter((m): m is Message => m.role === "user" || m.role === "assistant" || m.role === "toolResult");
-}
-
-const IMAGE_FILE_EXTENSIONS: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
-
-/** Saves images into the run directory as `<prefix>-<n>.<ext>` and returns their relative paths; a failed write is skipped. */
-function saveImages(runDir: RunDir, prefix: string, images: readonly { data: string; mimeType: string }[]): string[] {
-	return images.flatMap((image, i) => {
-		try {
-			return [runDir.writeImage(`${prefix}-${i + 1}.${IMAGE_FILE_EXTENSIONS[image.mimeType] ?? "png"}`, image.data)];
-		} catch {
-			return [];
-		}
-	});
-}
-
-/** `{ images: [paths] }` for a tool result that returned images (saved under `prefix`), else nothing. */
-function imagesAttr(runDir: RunDir, prefix: string, content: unknown): { images?: string[] } {
-	if (!Array.isArray(content)) return {};
-	const images = content.filter((b): b is { type: "image"; data: string; mimeType: string } => b?.type === "image" && typeof b.data === "string");
-	if (images.length === 0) return {};
-	const paths = saveImages(runDir, prefix, images);
-	return paths.length > 0 ? { images: paths } : {};
 }
