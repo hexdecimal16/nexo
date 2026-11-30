@@ -173,7 +173,7 @@ export interface SessionSummary {
 
 /**
  * Sessions that ran a turn (as `listSessionRows({ withTurns: true })`), most recently updated first, with each one's latest turn and its count of unreviewed turns. Only root runs
- * count as turns, and optimization runs never do.
+ * count as turns.
  */
 export function listSessionSummaries(db: Db, options: { limit?: number } = {}): SessionSummary[] {
 	return querySessionSummaries(db, options).sessions;
@@ -191,7 +191,7 @@ export function querySessionSummaries(db: Db, options: { limit?: number; cursor?
 	SELECT t.session_id, t.id, t.status, t.started_at,
 		ROW_NUMBER() OVER (PARTITION BY t.session_id ORDER BY t.turn_index DESC, t.started_at DESC, t.id DESC) AS recency,
 		(t.status != 'running' AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.run_id = t.id)) AS is_unreviewed
-	FROM runs t WHERE t.session_id IS NOT NULL AND t.parent_run_id IS NULL AND t.optim_run_id IS NULL
+	FROM runs t WHERE t.session_id IS NOT NULL AND t.parent_run_id IS NULL
 )
 SELECT s.*, last.id AS last_id, last.status AS last_status, last.started_at AS last_started_at,
 	(SELECT COUNT(*) FROM turns u WHERE u.session_id = s.id AND u.is_unreviewed) AS unreviewed

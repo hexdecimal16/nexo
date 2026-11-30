@@ -10,7 +10,6 @@
     "@google/genai": "2.21.0",
     "@nexo/mcp": "0.4.26",
     "@nexo/memory": "0.4.26",
-    "@nexo/optimize": "0.4.26",
     "@nexo/router": "0.4.26",
     "@nexo/scorers": "0.4.26",
     "@nexo/skills": "0.4.26",

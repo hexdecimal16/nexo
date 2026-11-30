@@ -20,9 +20,7 @@ export type SpanKind =
 	| "learn_call"
 	| "approval"
 	| "approval_call"
-	| "embedding_call"
-	| "optimize"
-	| "gepa_call";
+	| "embedding_call";
 
 export type SpanStatus = "running" | "ok" | "error";
 

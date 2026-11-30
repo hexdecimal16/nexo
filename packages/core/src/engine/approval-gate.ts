@@ -13,8 +13,8 @@ export type ApprovalClassify = ReturnType<typeof createApprovalClassifier>;
 
 export interface ApprovalGateDeps {
 	env: EngineEnv;
-	/** Session rules and auto mode in force; null for a rollout. */
-	approvals: RunApprovals | null;
+	/** Session rules and auto mode in force. */
+	approvals: RunApprovals;
 	/** The approver, in auto mode only. */
 	classify: ApprovalClassify | null;
 	/** Names the run on approval prompts (subagents). */
@@ -67,23 +67,21 @@ export class ApprovalGate {
 			args,
 			signal,
 			label,
-			approvals
-				? {
-						sessionRules: approvals.sessionRules,
-						...(approvals.addSessionRule ? { addSessionRule: approvals.addSessionRule } : {}),
-						...(classify
-							? {
-									classify: (name: string, a: unknown, s?: AbortSignal) => {
-										const early = this.early.get(toolCall.id);
-										this.early.delete(toolCall.id);
-										// Only for the arguments it judged: validation may have changed them since.
-										return early && early.signature === `${name}:${stableJson(a)}` ? early.verdict : classify(name, a, toolCall.id, s);
-									},
-								}
-							: {}),
-						allowAll: approvals.allowAll,
-					}
-				: undefined,
+			{
+				sessionRules: approvals.sessionRules,
+				...(approvals.addSessionRule ? { addSessionRule: approvals.addSessionRule } : {}),
+				...(classify
+					? {
+							classify: (name: string, a: unknown, s?: AbortSignal) => {
+								const early = this.early.get(toolCall.id);
+								this.early.delete(toolCall.id);
+								// Only for the arguments it judged: validation may have changed them since.
+								return early && early.signature === `${name}:${stableJson(a)}` ? early.verdict : classify(name, a, toolCall.id, s);
+							},
+						}
+					: {}),
+				allowAll: approvals.allowAll,
+			},
 		);
 		if (!auth.allowed) return { block: true, reason: toolErrorText(auth.error) };
 		this.by.set(toolCall.id, auth.by);
@@ -94,7 +92,7 @@ export class ApprovalGate {
 	/** Starts the approver for the message's other calls that will ask; policy, session rules and read-only bash need none. */
 	private prefetch(message: AssistantMessage, signal?: AbortSignal): void {
 		const { env, approvals, classify } = this.deps;
-		if (!classify || !approvals || approvals.allowAll) return;
+		if (!classify || approvals.allowAll) return;
 		const rules = approvals.sessionRules();
 		for (const block of message.content) {
 			if (this.early.size >= APPROVAL_PREFETCH_MAX) return;

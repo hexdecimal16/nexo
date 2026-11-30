@@ -52,8 +52,6 @@ export interface RunJson {
 	scores?: ScoreRow[];
 	/** System 1 → System 2 escalations that took effect. */
 	escalations?: number;
-	/** The optimization this run is a rollout of (or the optimizer's own run); absent or null otherwise. */
-	optimRunId?: string | null;
 	/**
 	 * The session turn whose workspace this run's `workspace/` started as a copy of, and the bytes of regular files
 	 * copied; absent when the run started with an empty or a shared workspace.

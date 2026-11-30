@@ -1,6 +1,6 @@
 // What nex offers on each page: a label and suggested questions. Pure, so it is tested under vitest.
 
-export type PageKey = "runs" | "run" | "cost" | "sessions" | "learning" | "judge" | "optim" | "wikis";
+export type PageKey = "runs" | "run" | "cost" | "sessions" | "learning" | "wikis";
 
 export interface PageContext {
 	page: PageKey;
@@ -15,8 +15,6 @@ const BASE: Record<PageKey, { label: string; prompts: string[] }> = {
 	cost: { label: "cost", prompts: ["Where is the spend going?", "Which runs were unusually expensive?"] },
 	sessions: { label: "sessions", prompts: ["Summarise my recent sessions"] },
 	learning: { label: "learning", prompts: ["What has nexo learned lately?", "Is anything worth retiring?"] },
-	judge: { label: "judge", prompts: ["How reliable is the judge?"] },
-	optim: { label: "optimization", prompts: ["What is the status of my optimizations?", "Does anything need approval?"] },
 	wikis: { label: "wikis", prompts: ["What is in my wikis?"] },
 };
 

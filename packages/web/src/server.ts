@@ -9,18 +9,12 @@ import type { ReadOnlyInfo } from "../public/lib/api-types.ts";
 import {
 	type ApiContext,
 	costResponse,
-	evalCasesResponse,
-	reviewEvalCaseResponse,
 	feedbackResponse,
-	judgeCalibrationResponse,
 	learnJobsResponse,
 	listRunsResponse,
 	memoriesResponse,
 	memoryDetailResponse,
 	metaResponse,
-	approveOptimResponse,
-	optimDetailResponse,
-	optimListResponse,
 	playbookResponse,
 	playbooksResponse,
 	retireMemoryResponse,
@@ -58,12 +52,8 @@ export interface WebServerOptions {
 	now?: () => Date;
 	/** Refuse every mutating route with CONFIG_INVALID (used when the nexo config, and so its redaction patterns, failed to load). */
 	readOnly?: ReadOnlyInfo | null;
-	/** The configured judge key (`models.judge` joined with `+`) and its same-family warnings, for the calibration view. */
-	judge?: { key: string | null; warnings: string[] };
 	/** `learning.enabled` of the loaded config (default off): verdicts then store human lessons and enqueue learn jobs. */
 	learning?: { enabled: boolean };
-	/** `optimize.minJudgeKappa` of the loaded config (default 0.6), for the approval gate. */
-	optimize?: { minJudgeKappa: number };
 	wikisDir?: string;
 	/** The model behind nex, the UI companion (the s1 role). Absent: the ask endpoint answers CONFIG_INVALID. */
 	companion?: CompanionModel | null;
@@ -86,7 +76,6 @@ const ROUTES = {
 	feedback: new RegExp(`^/api/runs/${RUN_ID}/feedback$`),
 	sessions: /^\/api\/sessions$/,
 	costs: /^\/api\/costs$/,
-	calibration: /^\/api\/judge\/calibration$/,
 	memories: /^\/api\/memories$/,
 	memory: new RegExp(`^/api/memories/${RUN_ID}$`),
 	memoryRetire: new RegExp(`^/api/memories/${RUN_ID}/retire$`),
@@ -94,12 +83,7 @@ const ROUTES = {
 	playbook: /^\/api\/playbooks\/([^/]{1,64})$/,
 	playbookRetire: /^\/api\/playbooks\/([^/]{1,64})\/items\/([^/]{1,64})\/retire$/,
 	learnJobs: /^\/api\/learn\/jobs$/,
-	optimList: /^\/api\/optim$/,
-	optim: new RegExp(`^/api/optim/${RUN_ID}$`),
-	optimApprove: new RegExp(`^/api/optim/${RUN_ID}/approve$`),
-	evalCases: /^\/api\/eval-cases$/,
 	reviewQueue: /^\/api\/review-queue$/,
-	evalCaseReview: new RegExp(`^/api/eval-cases/${RUN_ID}/(accept|dismiss)$`),
 	meta: /^\/api\/meta$/,
 	companion: /^\/api\/companion\/ask$/,
 	wikis: /^\/api\/wikis$/,
@@ -165,9 +149,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 		redact: options.redact,
 		now: options.now ?? (() => new Date()),
 		readOnly: options.readOnly ?? null,
-		judge: options.judge ?? { key: null, warnings: [] },
 		learning: options.learning ?? { enabled: false },
-		optimize: options.optimize ?? { minJudgeKappa: 0.6 },
 		wikisDir: options.wikisDir,
 	};
 	const assertWritable = (): void => {
@@ -241,10 +223,6 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 			if (method !== "GET") throw methodNotAllowed(method, path, "GET");
 			return sendJson(res, 200, costResponse(ctx, url.searchParams));
 		}
-		if (ROUTES.calibration.test(path)) {
-			if (method !== "GET") throw methodNotAllowed(method, path, "GET");
-			return sendJson(res, 200, judgeCalibrationResponse(ctx));
-		}
 		if (ROUTES.memories.test(path)) {
 			if (method !== "GET") throw methodNotAllowed(method, path, "GET");
 			return sendJson(res, 200, memoriesResponse(ctx, url.searchParams));
@@ -275,31 +253,9 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 			if (method !== "GET") throw methodNotAllowed(method, path, "GET");
 			return sendJson(res, 200, learnJobsResponse(ctx, url.searchParams));
 		}
-		if (ROUTES.optimList.test(path)) {
-			if (method !== "GET") throw methodNotAllowed(method, path, "GET");
-			return sendJson(res, 200, optimListResponse(ctx, url.searchParams));
-		}
-		if ((m = ROUTES.optim.exec(path))) {
-			if (method !== "GET") throw methodNotAllowed(method, path, "GET");
-			return sendJson(res, 200, optimDetailResponse(ctx, m[1] as string));
-		}
-		if ((m = ROUTES.optimApprove.exec(path))) {
-			if (method !== "POST") throw methodNotAllowed(method, path, "POST");
-			assertWritable();
-			return sendJson(res, 200, approveOptimResponse(ctx, m[1] as string));
-		}
 		if (ROUTES.reviewQueue.test(path)) {
 			if (method !== "GET") throw methodNotAllowed(method, path, "GET");
 			return sendJson(res, 200, reviewQueueResponse(ctx, url.searchParams));
-		}
-		if (ROUTES.evalCases.test(path)) {
-			if (method !== "GET") throw methodNotAllowed(method, path, "GET");
-			return sendJson(res, 200, evalCasesResponse(ctx, url.searchParams));
-		}
-		if ((m = ROUTES.evalCaseReview.exec(path))) {
-			if (method !== "POST") throw methodNotAllowed(method, path, "POST");
-			assertWritable();
-			return sendJson(res, 200, reviewEvalCaseResponse(ctx, m[1] as string, m[2] as "accept" | "dismiss"));
 		}
 		
 		if (path === "/api/home/folder") {

@@ -338,7 +338,8 @@ describe("nexo settings", () => {
 		expect(out).toMatch(/^Models\n {2}models\.s1 = /);
 		expect(out).toContain("  budgets.perRunUsd = 0.75 (user)");
 		expect(out.indexOf("Budgets\n")).toBeLessThan(out.indexOf("  budgets.perRunUsd"));
-		expect(out.indexOf("Optimization\n")).toBeLessThan(out.indexOf("  budgets.optimDefaultUsd"));
+		expect(out.indexOf("Scoring\n")).toBeLessThan(out.indexOf("  models.judge"));
+		expect(out).not.toContain("optimize.");
 	});
 
 	it("get and set work without a terminal or a valid config", async () => {
@@ -381,10 +382,10 @@ describe("nexo settings", () => {
 		expect((await run("set", "memory.enabled", "false")).code).toBe(0);
 		expect((await run("set", "learning.perJobUsd", "0.3")).code).toBe(0);
 		expect((await run("set", "memory.maxTokens", "900")).code).toBe(0);
-		expect((await run("set", "optimize.patience", "8")).code).toBe(0);
-		expect(await run("get", "optimize.patience")).toEqual({ code: 0, out: "8" });
-		expect(file().optimize).toEqual({ patience: 8 });
-		expect(await run("reset", "optimize.patience")).toEqual({ code: 0, out: "optimize.patience = 5" });
+		expect((await run("set", "loop.repeatLimit", "8")).code).toBe(0);
+		expect(await run("get", "loop.repeatLimit")).toEqual({ code: 0, out: "8" });
+		expect(file().loop).toEqual({ repeatLimit: 8 });
+		expect(await run("reset", "loop.repeatLimit")).toEqual({ code: 0, out: "loop.repeatLimit = 3" });
 		expect(file().memory).toEqual({ enabled: false, maxTokens: 900 });
 		expect(await run("reset", "models.judge")).toEqual({ code: 0, out: "models.judge = unset" });
 		expect(file().models.judge).toBeUndefined();
@@ -397,7 +398,8 @@ describe("nexo settings", () => {
 			["set", "memory.enabled", "maybe"],
 			["set", "scoring.judge", "maybe"],
 			["set", "memory.maxTokens", "-1"],
-			["set", "optimize.minCases", "2"],
+			["set", "loop.repeatLimit", "1.5"],
+			["get", "optimize.patience"],
 			["reset"],
 			["reset", "nope.key"],
 			["reset", "a", "b"],

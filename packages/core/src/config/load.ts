@@ -38,10 +38,22 @@ export function deepMerge(...layers: unknown[]): Record<string, unknown> {
 	return out;
 }
 
-/** Parses a config file; CONFIG_INVALID naming the file when it is not valid JSON. */
+/** Settings of the offline optimizer, removed in 0.4.27. Reading a config file drops them, so older config files still load. */
+const REMOVED_KEYS: readonly (readonly [string, ...string[]])[] = [["optimize"], ["budgets", "optimDefaultUsd"]];
+
+function dropRemovedKeys(data: unknown): unknown {
+	for (const path of REMOVED_KEYS) {
+		let node: unknown = data;
+		for (const key of path.slice(0, -1)) node = isPlainObject(node) ? node[key] : undefined;
+		if (isPlainObject(node)) delete node[path[path.length - 1] as string];
+	}
+	return data;
+}
+
+/** Parses a config file, without the removed settings; CONFIG_INVALID naming the file when it is not valid JSON. */
 export function readConfigFile(file: string): unknown {
 	try {
-		return JSON.parse(readFileSync(file, "utf8"));
+		return dropRemovedKeys(JSON.parse(readFileSync(file, "utf8")));
 	} catch (cause) {
 		throw new NexoError({
 			code: "CONFIG_INVALID",
@@ -186,18 +198,6 @@ function assertEmbeddingConfigured(config: NexoConfig, projectLayer: unknown, ov
 	}
 }
 
-/** `optimize.minJudgeKappa` gates promotion of judge-only evidence, so a project config (a cloned repo) may not lower it. Throws CONFIG_INVALID. */
-function assertKappaFromUser(projectLayer: unknown, overrides: unknown, homeFile: string): void {
-	const setsKappa = (layer: unknown) => isPlainObject(layer) && isPlainObject(layer.optimize) && "minJudgeKappa" in layer.optimize;
-	if (!setsKappa(projectLayer) || setsKappa(overrides)) return;
-	throw new NexoError({
-		code: "CONFIG_INVALID",
-		message: "Invalid configuration:\n  /optimize/minJudgeKappa must not be set in ./.nexo/config.json",
-		hint: `The judge agreement a promotion needs is your decision; set optimize.minJudgeKappa in ${homeFile}`,
-		context: { path: "/optimize/minJudgeKappa" },
-	});
-}
-
 const MCP_SERVER_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 /** The mcp section of the user-level layers only: defaults, `~/.nexo/config.json` and CLI overrides. */
@@ -286,7 +286,6 @@ export function loadConfig(options: LoadConfigOptions): LoadedConfig {
 	// Values from ./.nexo/config.json come from a file in the working directory (a cloned repo), so they are marked or confined.
 	const projectLayer = !projectIsUserFile && sources.includes(projectFile) ? layers[sources.indexOf(projectFile)] : undefined;
 	assertEmbeddingConfigured(config, projectLayer, options.overrides, options.paths.config);
-	assertKappaFromUser(projectLayer, options.overrides, options.paths.config);
 	config.scoring.scorersOrigin = fromProject(projectLayer, options.overrides, "scoring", "scorers") ? "project" : "user";
 	config.scoring.scorerTools = userToolPolicy(sources.includes(options.paths.config) ? layers[sources.indexOf(options.paths.config)] : undefined, options.overrides, options.paths.config);
 	// MCP servers are user-level only: a server runs a command, so a cloned repo must not add one.

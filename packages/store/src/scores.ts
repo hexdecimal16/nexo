@@ -103,6 +103,20 @@ export function listScores(db: Db, runId: string): ScoreRow[] {
 	return db.prepare("SELECT * FROM scores WHERE run_id = ? ORDER BY round, rowid").all(runId).map(decode);
 }
 
+/** True when the run's latest-round llm_judge verdict and its latest human verdict disagree; false when either is missing. */
+export function judgeDisagrees(db: Db, runId: string): boolean {
+	const judge = db
+		.prepare(
+			`SELECT passed FROM scores WHERE run_id = ? AND scorer_type = 'llm_judge' AND status = 'ok'
+			AND round = (SELECT MAX(round) FROM scores WHERE run_id = ?) ORDER BY rowid LIMIT 1`,
+		)
+		.get(runId, runId);
+	if (!judge || judge.passed === null) return false;
+	const human = db.prepare("SELECT verdict FROM feedback WHERE run_id = ? ORDER BY created_at DESC, id DESC LIMIT 1").get(runId);
+	if (!human) return false;
+	return (Number(judge.passed) === 1) !== (human.verdict === "done");
+}
+
 /** Inserts scores taken from run.json during reindex, unless the run already has scores. */
 export function restoreScores(db: Db, runId: string, rows: readonly ScoreRow[]): number {
 	const existing = Number(db.prepare("SELECT COUNT(*) AS n FROM scores WHERE run_id = ?").get(runId)?.n ?? 0);

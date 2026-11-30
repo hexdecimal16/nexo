@@ -23,7 +23,7 @@ describe("setting groups", () => {
 		const group = (key: string) => EDITABLE_SETTINGS.find((d) => d.key === key)?.group;
 		expect(group("models.s1")).toBe("models");
 		expect(group("models.judge")).toBe("scoring");
-		expect(group("budgets.optimDefaultUsd")).toBe("optimize");
+		expect(group("budgets.dailyUsd")).toBe("budgets");
 		expect(group("loop.repeatLimit")).toBe("runs");
 		expect(group("learning.enabled")).toBe("memory");
 	});

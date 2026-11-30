@@ -2,18 +2,7 @@ import { closeSync, constants, createReadStream, existsSync, fstatSync, lstatSyn
 import type { ServerResponse } from "node:http";
 import { extname, join, relative, sep } from "node:path";
 import {
-	agreementStats,
-	approveOptimRun,
-	type EvalCaseRow,
-	listEvalCasesByStatus,
-	reviewProposedCase,
-	checkPromotion,
 	getArtifact,
-	getOptimRun,
-	listOptimCandidates,
-	queryOptimRuns,
-	type OptimRunRow,
-	confusionMatrix,
 	COST_DIMENSIONS,
 	costReport,
 	type Db,
@@ -24,11 +13,8 @@ import {
 	invalidRequest,
 	isRunStatus,
 	judgeDisagrees,
-	judgeHumanPairs,
 	latestFeedback,
-	listCalibrations,
 	listChildSummaries,
-	listDisagreements,
 	listFeedback,
 	listScores,
 	querySessionSummaries,
@@ -66,24 +52,15 @@ import { resolveConfined, isWikiPageFile, parseWikiMeta, resolveWikiPagePath, wi
 import type {
 	CostResponse,
 	DirListing,
-	EvalCaseItem,
-	EvalCaseResponse,
-	EvalCasesResponse,
 	Escalation,
 	Feedback,
 	FeedbackResponse,
 	FileEntry,
-	JudgeCalibrationResponse,
 	LearnJobsResponse,
 	MemoryDetailResponse,
 	MemoryListResponse,
 	MemoryRetireResponse,
 	MetaResponse,
-	OptimApproveResponse,
-	OptimDetailResponse,
-	OptimListResponse,
-	OptimReport,
-	OptimRunItem,
 	PlaybookItem,
 	PlaybookListResponse,
 	PlaybookResponse,
@@ -112,12 +89,8 @@ export interface ApiContext {
 	now: () => Date;
 	/** Set when writes are refused because the nexo config could not be loaded. */
 	readOnly: ReadOnlyInfo | null;
-	/** The configured judge and its same-family warnings; key null without a judge. */
-	judge: { key: string | null; warnings: string[] };
 	/** `learning.enabled` of the loaded config: verdicts then store human lessons and enqueue learn jobs. */
 	learning: { enabled: boolean };
-	/** `optimize.minJudgeKappa` of the loaded config, for the approval gate. */
-	optimize: { minJudgeKappa: number };
 	wikisDir?: string;
 }
 
@@ -266,19 +239,6 @@ function listEscalations(db: Db, runId: string): Escalation[] {
 			to: text(s.attrs.to),
 			continuationError: failure(s.attrs.continuationError),
 		}));
-}
-
-/** Judge calibration (spec §7.4, §11): live agreement on current verdicts, stored `nexo eval judge` results and disagreements. Read-only. */
-export function judgeCalibrationResponse(ctx: ApiContext): JudgeCalibrationResponse {
-	const key = ctx.judge.key;
-	const matrix = key === null ? null : confusionMatrix(judgeHumanPairs(ctx.db, key));
-	return {
-		judgeKey: key,
-		warnings: ctx.judge.warnings,
-		current: matrix ? { ...agreementStats(matrix), matrix } : null,
-		history: listCalibrations(ctx.db, key === null ? {} : { judgeKey: key }),
-		disagreements: listDisagreements(ctx.db, key === null ? {} : { judgeKey: key }),
-	};
 }
 
 export function spanTreeResponse(ctx: ApiContext, id: string): SpanTreeResponse {
@@ -592,57 +552,6 @@ export function retirePlaybookItemResponse(ctx: ApiContext, name: string, key: s
 	return { item: itemView(ctx, item), version: version ? versionView(version) : null };
 }
 
-function optimItem(ctx: ApiContext, run: OptimRunRow): OptimRunItem {
-	return {
-		...run,
-		baseVersion: getArtifact(ctx.db, run.baseArtifactId)?.version ?? null,
-		bestVersion: run.bestArtifactId ? (getArtifact(ctx.db, run.bestArtifactId)?.version ?? null) : null,
-	};
-}
-
-function requireOptimRun(ctx: ApiContext, id: string): OptimRunRow {
-	const run = getOptimRun(ctx.db, id);
-	if (!run) throw new NexoError({ code: "NOT_FOUND", message: `Optimization ${id} does not exist`, context: { optimRunId: id } });
-	return run;
-}
-
-/** The optimization's report.json; null when there is none or it cannot be read. */
-function readOptimReport(run: OptimRunRow): OptimReport | null {
-	if (!run.reportRef) return null;
-	try {
-		return JSON.parse(readFileSync(join(run.dirPath, run.reportRef), "utf8")) as OptimReport;
-	} catch {
-		return null;
-	}
-}
-
-/** `GET /api/optim?limit=&offset=&cursor=`: one page of optimizations, newest first. */
-export function optimListResponse(ctx: ApiContext, params: URLSearchParams): OptimListResponse {
-	const { runs, nextCursor, total } = queryOptimRuns(ctx.db, { limit: intParam(params, "limit", 50), cursor: optional(params, "cursor"), offset: intParam(params, "offset", 0) });
-	return { runs: runs.map((run) => optimItem(ctx, run)), nextCursor, total };
-}
-
-/** `GET /api/optim/{id}`: the optimization, its candidates (lineage), its holdout report and whether it can be approved. */
-export function optimDetailResponse(ctx: ApiContext, id: string): OptimDetailResponse {
-	const run = requireOptimRun(ctx, id);
-	return {
-		run: optimItem(ctx, run),
-		candidates: listOptimCandidates(ctx.db, id).map((c) => {
-			const artifact = getArtifact(ctx.db, c.artifactId);
-			return { ...c, version: artifact?.version ?? null, artifactStatus: artifact?.status ?? null };
-		}),
-		report: readOptimReport(run),
-		promotion: checkPromotion(ctx.db, run, ctx.optimize.minJudgeKappa),
-	};
-}
-
-/** `POST /api/optim/{id}/approve`: a user action; refused with 409 (state) or 403 (judge-only evidence with low κ). */
-export function approveOptimResponse(ctx: ApiContext, id: string): OptimApproveResponse {
-	requireOptimRun(ctx, id);
-	const { promoted, replaced } = approveOptimRun(ctx.db, id, { minJudgeKappa: ctx.optimize.minJudgeKappa, nowIso: ctx.now().toISOString() });
-	return { promoted: versionView(promoted), replaced: replaced ? versionView(replaced) : null, run: optimItem(ctx, requireOptimRun(ctx, id)) };
-}
-
 /** `GET /api/learn/jobs?status=&limit=&offset=&cursor=`: job counts by status and one page of jobs, newest first. */
 export function learnJobsResponse(ctx: ApiContext, params: URLSearchParams): LearnJobsResponse {
 	const { jobs, nextCursor, total } = queryLearnJobs(ctx.db, { status: optional(params, "status"), limit: intParam(params, "limit", 50), cursor: optional(params, "cursor"), offset: intParam(params, "offset", 0) });
@@ -652,24 +561,6 @@ export function learnJobsResponse(ctx: ApiContext, params: URLSearchParams): Lea
 		nextCursor,
 		total,
 	};
-}
-
-function evalCaseItem(c: EvalCaseRow): EvalCaseItem {
-	return { id: c.id, target: c.target, input: c.input, origin: c.origin, status: c.status, clusterSize: c.minedFrom?.length ?? 0, createdAt: c.createdAt };
-}
-
-/** `GET /api/eval-cases?status=proposed|active|dismissed`: cases in that status, newest first, at most 100. */
-export function evalCasesResponse(ctx: ApiContext, params: URLSearchParams): EvalCasesResponse {
-	const status = params.get("status") ?? "proposed";
-	if (status !== "proposed" && status !== "active" && status !== "dismissed") {
-		throw new NexoError({ code: "INVALID_REQUEST", message: `Unknown eval case status "${status}"`, hint: "Use proposed, active or dismissed", context: { status } });
-	}
-	return { cases: listEvalCasesByStatus(ctx.db, status, 100).map(evalCaseItem) };
-}
-
-/** `POST /api/eval-cases/{id}/accept|dismiss`: a user decision on a proposed case; 404 unknown, 409 not proposed. */
-export function reviewEvalCaseResponse(ctx: ApiContext, id: string, decision: "accept" | "dismiss"): EvalCaseResponse {
-	return { case: evalCaseItem(reviewProposedCase(ctx.db, id, decision, { redact: ctx.redact, nowIso: ctx.now().toISOString() })) };
 }
 
 function parseSummary(content: string): string | undefined {

@@ -1,19 +1,17 @@
 import { realpathSync, statSync } from "node:fs";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { isModelAllowed, type ModelChoice, type ResolvedModel, resolveModel, type RouterPolicy } from "@nexo/router";
-import { parseSkillFile, type Skill } from "@nexo/skills";
+import type { Skill } from "@nexo/skills";
 import {
 	type ArtifactKind,
 	type ArtifactRow,
 	type ArtifactSetMember,
 	createArtifactSet,
 	type Db,
-	getActiveArtifact,
-	resolveSourcedArtifact,
+	ensureManualArtifact,
 	type RunDir,
 } from "@nexo/store";
 import { NexoError, type Redactor } from "@nexo/telemetry";
-import { builtinToolDescriptions } from "@nexo/tools";
 import type { NexoConfig } from "../config/schema.ts";
 import type { RunBudget } from "../cost/budget.ts";
 import { loadJudgeRubric, loadRouterPolicy } from "../scoring/sources.ts";
@@ -79,30 +77,20 @@ export function resolveSharedWorkspace(request: RunRequest, parent: ParentLink |
 	return real;
 }
 
-/** Where a run finds the versions of its artifacts. */
+/** Where a run records the versions of its artifacts. */
 export interface ArtifactSource {
 	db: Db;
 	redact: Redactor;
-	/** An optimization rollout's candidate, used instead of the version a normal run would use. */
-	rolloutCandidate: ArtifactRow | null;
 }
 
-/** The version a run uses for an artifact with a source: the rollout's candidate, else the sourced version (spec D2). */
+/** The version of an artifact with a source (SKILL.md, a built-in prompt): the source text as the active manual version. */
 export function versionOf(src: ArtifactSource, kind: ArtifactKind, name: string, source: string, nowIso: string): ArtifactRow {
-	const candidate = src.rolloutCandidate;
-	return candidate && candidate.kind === kind && candidate.name === name ? candidate : resolveSourcedArtifact(src.db, kind, name, src.redact(source), nowIso);
+	return ensureManualArtifact(src.db, kind, name, src.redact(source), nowIso);
 }
 
-/** The text a run uses: the source itself while its manual mirror is in use, else the promoted or candidate text. */
-function textOf(artifact: ArtifactRow, source: string): string {
-	return artifact.origin === "manual" ? source : artifact.content;
-}
-
-/** A skill with the body of the version this run uses. */
-export function effectiveSkill(src: ArtifactSource, skill: Skill, nowIso: string): { skill: Skill; artifact: ArtifactRow } {
-	const artifact = versionOf(src, "skill", skill.name, skill.content, nowIso);
-	if (artifact.origin === "manual") return { skill, artifact };
-	return { skill: { ...skill, content: artifact.content, body: parseSkillFile(artifact.content, skill.filePath).body }, artifact };
+/** Records the version of `skill` a run uses: its SKILL.md as the active manual version. */
+export function skillVersion(src: ArtifactSource, skill: Skill, nowIso: string): ArtifactRow {
+	return versionOf(src, "skill", skill.name, skill.content, nowIso);
 }
 
 export interface SnapshotInput {
@@ -123,10 +111,8 @@ export interface RunArtifacts {
 	artifactSetId: string;
 	systemPrompt: string;
 	plannerPrompt: string;
-	/** The `--skill` skill with the body this run uses. */
+	/** The `--skill` skill. */
 	skill: Skill | undefined;
-	/** Descriptions that replace a built-in tool's own: the rollout's candidate, else a promoted version. Empty for a normal run. */
-	toolDescriptionOverrides: Map<string, string>;
 	policy: RouterPolicy;
 	/** The judge rubric; empty when no judge scores the run. */
 	rubric: string;
@@ -135,7 +121,7 @@ export interface RunArtifacts {
 /** Snapshots the exact artifacts a run uses: the artifact set in the DB and the texts under the run's `artifacts/`. */
 export function snapshotArtifacts(input: SnapshotInput): RunArtifacts {
 	const { src, config, runDir, skill, startPlaybook, nowIso } = input;
-	const { db, rolloutCandidate } = src;
+	const { db } = src;
 	const members: ArtifactSetMember[] = [];
 	const addMember = (artifact: ArtifactRow) => members.push({ kind: artifact.kind, name: artifact.name, artifactId: artifact.id, version: artifact.version });
 	/** Adds the version to the artifact set and writes the text the run uses into `artifacts/`. */
@@ -143,27 +129,9 @@ export function snapshotArtifacts(input: SnapshotInput): RunArtifacts {
 		addMember(artifact);
 		runDir.writeArtifact(relPath, content);
 	};
-	const systemVersion = versionOf(src, "system_prompt", "default", DEFAULT_SYSTEM_PROMPT, nowIso);
-	const systemPrompt = textOf(systemVersion, DEFAULT_SYSTEM_PROMPT);
-	snapshot(systemVersion, systemPrompt, "system_prompt.md");
-	const plannerVersion = versionOf(src, "planner_prompt", "default", DEFAULT_PLANNER_PROMPT, nowIso);
-	const plannerPrompt = textOf(plannerVersion, DEFAULT_PLANNER_PROMPT);
-	snapshot(plannerVersion, plannerPrompt, "planner_prompt.md");
-	let runSkill = skill;
-	if (skill) {
-		const effective = effectiveSkill(src, skill, nowIso);
-		runSkill = effective.skill;
-		snapshot(effective.artifact, effective.skill.content, `skills/${skill.name}/SKILL.md`);
-	}
-	const toolDescriptionOverrides = new Map<string, string>();
-	for (const toolName of Object.keys(builtinToolDescriptions())) {
-		const candidate = rolloutCandidate && rolloutCandidate.kind === "tool_description" && rolloutCandidate.name === toolName ? rolloutCandidate : undefined;
-		const version = candidate ?? getActiveArtifact(db, "tool_description", toolName);
-		// A manual version mirrors the built-in text, so only a promoted or candidate version changes what the agent sees.
-		if (!version || (version.origin === "manual" && !candidate)) continue;
-		snapshot(version, version.content, `tools/${toolName}.md`);
-		if (version.origin !== "manual") toolDescriptionOverrides.set(toolName, version.content);
-	}
+	snapshot(versionOf(src, "system_prompt", "default", DEFAULT_SYSTEM_PROMPT, nowIso), DEFAULT_SYSTEM_PROMPT, "system_prompt.md");
+	snapshot(versionOf(src, "planner_prompt", "default", DEFAULT_PLANNER_PROMPT, nowIso), DEFAULT_PLANNER_PROMPT, "planner_prompt.md");
+	if (skill) snapshot(skillVersion(src, skill, nowIso), skill.content, `skills/${skill.name}/SKILL.md`);
 	if (skill && startPlaybook?.content.trim()) snapshot(startPlaybook, startPlaybook.content, `playbooks/${skill.name}.md`);
 	const routerPolicy = loadRouterPolicy(db, config, nowIso, src.redact);
 	snapshot(routerPolicy.artifact, routerPolicy.artifact.content, "router_policy.json");
@@ -175,10 +143,9 @@ export function snapshotArtifacts(input: SnapshotInput): RunArtifacts {
 	}
 	return {
 		artifactSetId: createArtifactSet(db, members, nowIso),
-		systemPrompt,
-		plannerPrompt,
-		skill: runSkill,
-		toolDescriptionOverrides,
+		systemPrompt: DEFAULT_SYSTEM_PROMPT,
+		plannerPrompt: DEFAULT_PLANNER_PROMPT,
+		skill,
 		policy: routerPolicy.policy,
 		rubric,
 	};

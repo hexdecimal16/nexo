@@ -28,7 +28,7 @@ export interface SettingDefinition {
 	group: SettingGroupId;
 }
 
-export type SettingGroupId = "models" | "budgets" | "tools" | "runs" | "memory" | "scoring" | "optimize";
+export type SettingGroupId = "models" | "budgets" | "tools" | "runs" | "memory" | "scoring";
 
 /** Setting groups in display order. */
 export const SETTING_GROUPS: readonly { id: SettingGroupId; label: string }[] = [
@@ -38,7 +38,6 @@ export const SETTING_GROUPS: readonly { id: SettingGroupId; label: string }[] = 
 	{ id: "runs", label: "Runs & sessions" },
 	{ id: "memory", label: "Memory & learning" },
 	{ id: "scoring", label: "Scoring" },
-	{ id: "optimize", label: "Optimization" },
 ];
 
 export function settingGroupLabel(id: SettingGroupId): string {
@@ -46,7 +45,6 @@ export function settingGroupLabel(id: SettingGroupId): string {
 }
 
 function groupOf(key: string): SettingGroupId {
-	if (key === "budgets.optimDefaultUsd" || key.startsWith("optimize.")) return "optimize";
 	if (key === "models.judge" || key.startsWith("scoring.")) return "scoring";
 	if (key.startsWith("models.")) return "models";
 	if (key.startsWith("budgets.")) return "budgets";
@@ -111,12 +109,6 @@ const SETTING_LIST: readonly Omit<SettingDefinition, "group">[] = [
 	},
 	{ key: "budgets.dailyUsd", label: "Daily budget", description: "Spending cap per UTC day, in USD", type: USD },
 	{ key: "budgets.monthlyUsd", label: "Monthly budget", description: "Spending cap per UTC month, in USD", type: USD },
-	{
-		key: "budgets.optimDefaultUsd",
-		label: "Optimization budget",
-		description: "Default spending cap for one `nexo optimize` run, in USD (--budget-usd overrides)",
-		type: USD,
-	},
 	...Object.keys(DEFAULT_CONFIG.tools.policy).map(
 		(tool): Omit<SettingDefinition, "group"> => ({
 			key: `tools.policy.${tool}`,
@@ -162,18 +154,6 @@ const SETTING_LIST: readonly Omit<SettingDefinition, "group">[] = [
 		type: { kind: "boolean" },
 	},
 	{
-		key: "optimize.reflectionTier",
-		label: "Optimizer edit model",
-		description: "Which model tier writes candidate edits in `nexo optimize` (s1 is cheaper; edit quality barely depends on model size)",
-		type: { kind: "enum", values: ["s1", "s2"] },
-	},
-	{
-		key: "optimize.maxCaseDrop",
-		label: "Optimizer max case drop",
-		description: "Largest quality drop on one holdout case a promoted candidate may have (0 to 1); a larger drop or a lower holdout mean reverts to the base version",
-		type: { kind: "number", integer: false, min: 0, max: 1 },
-	},
-	{
 		key: "loop.maxToolCalls",
 		label: "Max tool calls",
 		description: "Most tool calls one run may make before it is stopped and told to report (0 = no cap)",
@@ -215,7 +195,7 @@ const SETTING_LIST: readonly Omit<SettingDefinition, "group">[] = [
 		description: "Model that decides approvals in auto mode: s1, s2 or provider/model-id (effort defaults to low)",
 		type: { kind: "modelOrRef" },
 	},
-	{ key: "models.embedding", label: "Model embedding", description: "Embedding model for memory, eval mining and optimization novelty checks (provider/model-id); its price goes in pricingOverrides in config.json", type: { kind: "model" } },
+	{ key: "models.embedding", label: "Model embedding", description: "Embedding model for memory retrieval and deduplication (provider/model-id); its price goes in pricingOverrides in config.json", type: { kind: "model" } },
 	{ key: "learning.enabled", label: "Learning", description: "Learn lessons from judged runs (on/off)", type: { kind: "boolean" } },
 	{ key: "learning.perJobUsd", label: "Learning budget per job", description: "Spending cap for one learn job, in USD", type: USD },
 	{ key: "memory.enabled", label: "Memory", description: "Retrieve stored memories into the prompt (on/off)", type: { kind: "boolean" } },
@@ -224,36 +204,6 @@ const SETTING_LIST: readonly Omit<SettingDefinition, "group">[] = [
 		label: "Memory tokens",
 		description: "Most tokens of retrieved memories added to a prompt",
 		type: { kind: "number", integer: true, min: 0 },
-	},
-	{
-		key: "optimize.minCases",
-		label: "Optimization min cases",
-		description: "Fewest eval cases an optimization needs",
-		type: { kind: "number", integer: true, min: 3 },
-	},
-	{
-		key: "optimize.patience",
-		label: "Optimization patience",
-		description: "Iterations without a new Pareto member before an optimization stops",
-		type: { kind: "number", integer: true, min: 1 },
-	},
-	{
-		key: "optimize.minJudgeKappa",
-		label: "Promotion min judge κ",
-		description: "Lowest judge–human agreement (Cohen's κ) that lets judge-only evidence promote a candidate",
-		type: { kind: "number", integer: false, min: -1, max: 1 },
-	},
-	{
-		key: "optimize.noveltySimilarity",
-		label: "Optimization novelty limit",
-		description: "Embedding similarity (0.5 to 1) at or above which a reflected text is skipped as a near-duplicate of a candidate",
-		type: { kind: "number", integer: false, min: 0.5, max: 1 },
-	},
-	{
-		key: "optimize.offspringAlpha",
-		label: "Optimization offspring penalty",
-		description: "How strongly a parent's child count lowers its chance of being picked again (0 turns it off)",
-		type: { kind: "number", integer: false, min: 0, max: 10 },
 	},
 ];
 

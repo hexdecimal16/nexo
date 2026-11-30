@@ -28,16 +28,10 @@ export const JudgeVerdictSchema = Type.Object(
 );
 export type JudgeVerdict = Static<typeof JudgeVerdictSchema>;
 
-export const PairwiseVerdictSchema = Type.Object(
-	{ preferred: Type.Union([Type.Literal("first"), Type.Literal("second"), Type.Literal("tie")]), rationale: Type.String({ minLength: 1 }) },
-	{ additionalProperties: false },
-);
-export type PairwiseVerdict = Static<typeof PairwiseVerdictSchema>;
-
 export interface JudgeRequest {
 	system: string;
 	user: string;
-	/** Span label: "score", "score-repair", "pairwise" or "pairwise-repair". */
+	/** Span label: "score" or "score-repair". */
 	purpose: string;
 }
 
@@ -75,11 +69,6 @@ const SCORE_SYSTEM = `You are an impartial judge of an AI agent's work. Grade on
 ${DATA_BLOCK_NOTE}
 Reply with only a JSON object, no prose and no code fence:
 {"score": <number from 0 to 1>, "criteria": [{"name": "<criterion>", "passed": <true|false>, "note": "<one sentence>"}], "rationale": "<two to four sentences>"}`;
-
-const PAIRWISE_SYSTEM = `You are an impartial judge comparing two answers to the same instruction. Grade only against the rubric. The order of the answers is random; do not prefer either position, and do not reward length.
-${DATA_BLOCK_NOTE}
-Reply with only a JSON object, no prose and no code fence:
-{"preferred": "first" | "second" | "tie", "rationale": "<two to four sentences>"}`;
 
 function clip(text: string, max: number): string {
 	if (text.length <= max) return text;
@@ -307,91 +296,4 @@ export function judgeScorer(options: JudgeOptions): Scorer {
 			};
 		},
 	};
-}
-
-export type PairwiseWinner = "A" | "B" | "tie";
-
-export interface PairwiseInput {
-	instruction: string;
-	outputA: string;
-	outputB: string;
-	rubric: string;
-	reference?: string;
-}
-
-export interface PairwiseVote {
-	model: string;
-	/** Preference with A shown first, and with B shown first; null when that call failed. */
-	aFirst: PairwiseWinner | null;
-	bFirst: PairwiseWinner | null;
-	/** The rationale of each order's verdict; null when that call failed. */
-	aFirstRationale: string | null;
-	bFirstRationale: string | null;
-	/** The model's verdict: the shared preference when both orders agree, otherwise a tie. */
-	winner: PairwiseWinner;
-	error?: string;
-}
-
-export interface PairwiseResult {
-	winner: PairwiseWinner;
-	votes: PairwiseVote[];
-	costUsd: number;
-	costUnknown: boolean;
-}
-
-function pairwisePrompt(input: PairwiseInput, first: string, second: string): string {
-	return [
-		`# Rubric\n${input.rubric}`,
-		`# Instruction\n${dataBlock("instruction", input.instruction)}`,
-		...(input.reference ? [`# Reference answer or feedback\n${dataBlock("reference", input.reference)}`] : []),
-		`# First answer\n${dataBlock("first_answer", clip(first, MAX_JUDGED_OUTPUT_CHARS / 2) || "(empty)")}`,
-		`# Second answer\n${dataBlock("second_answer", clip(second, MAX_JUDGED_OUTPUT_CHARS / 2) || "(empty)")}`,
-	].join("\n\n");
-}
-
-/**
- * Pairwise comparison for A/B tests and the optimizer (spec §7.4). Each model judges both orders; a split between the
- * orders is a tie for that model. Across a panel the majority of A and B wins; equal counts are a tie. A model whose
- * calls fail counts as a tie; SCORER_FAILED is thrown only when every call failed.
- */
-export async function comparePairwise(caller: JudgeCaller, models: readonly ModelRef[], input: PairwiseInput, signal: AbortSignal): Promise<PairwiseResult> {
-	let costUsd = 0;
-	let costUnknown = false;
-	let failures = 0;
-	const ask = async (model: ModelRef, first: string, second: string): Promise<{ preferred: PairwiseVerdict["preferred"]; rationale: string } | null> => {
-		try {
-			const r = await completeStructured<PairwiseVerdict>(
-				caller,
-				model,
-				{ system: PAIRWISE_SYSTEM, user: pairwisePrompt(input, first, second), purpose: "pairwise" },
-				PairwiseVerdictSchema,
-				signal,
-			);
-			costUsd += r.costUsd;
-			costUnknown ||= r.costUnknown;
-			return { preferred: r.value.preferred, rationale: r.value.rationale };
-		} catch (error) {
-			if (signal.aborted) throw signal.reason ?? error;
-			const ctx = error instanceof NexoError ? error.context : undefined;
-			costUsd += typeof ctx?.costUsd === "number" ? ctx.costUsd : 0;
-			costUnknown ||= ctx?.costUnknown === true;
-			failures++;
-			return null;
-		}
-	};
-	const votes = await Promise.all(
-		models.map(async (model): Promise<PairwiseVote> => {
-			const [ab, ba] = await Promise.all([ask(model, input.outputA, input.outputB), ask(model, input.outputB, input.outputA)]);
-			const aFirst: PairwiseWinner | null = ab === null ? null : ab.preferred === "first" ? "A" : ab.preferred === "second" ? "B" : "tie";
-			const bFirst: PairwiseWinner | null = ba === null ? null : ba.preferred === "first" ? "B" : ba.preferred === "second" ? "A" : "tie";
-			const winner: PairwiseWinner = aFirst !== null && aFirst === bFirst ? aFirst : "tie";
-			return { model: modelKeyOf(model), aFirst, bFirst, winner, aFirstRationale: ab?.rationale ?? null, bFirstRationale: ba?.rationale ?? null };
-		}),
-	);
-	if (failures === models.length * 2) {
-		throw new NexoError({ code: "SCORER_FAILED", message: "Every pairwise judge call failed", context: { costUsd, costUnknown, models: models.map(modelKeyOf) } });
-	}
-	const a = votes.filter((v) => v.winner === "A").length;
-	const b = votes.filter((v) => v.winner === "B").length;
-	return { winner: a > b ? "A" : b > a ? "B" : "tie", votes, costUsd, costUnknown };
 }

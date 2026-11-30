@@ -63,19 +63,6 @@ export const USAGE = `Usage:
   nexo cost [--by model|tier|day|run|skill] [--since YYYY-MM-DD]
   nexo reindex
   nexo review-queue [--limit <n>] [--days <n>]   recent runs without a verdict, worst first
-  nexo eval judge [--judge <provider/id[+provider/id…]>]   judge-vs-human agreement and Cohen's κ
-  nexo eval add --target <target> --input <text> [--skill <name>] [--expected <text>] [--feedback <text>]
-  nexo eval list --target <target>
-  nexo eval mine --target <target> [--days <n>]   propose eval cases from unreviewed runs
-  nexo eval accept <case-id> [--expected <text>]
-  nexo eval dismiss <case-id>
-  nexo eval golden revert <case-id>
-  nexo optimize --target skill:<name>|tool:<name>|system_prompt|planner_prompt|judge_rubric [--budget-usd <n>] [--max-rollouts <n>] [--seed <n>]
-  nexo optimize climb --target skill:<name>|tool:<name>|system_prompt|planner_prompt [--case <id>] [--guards <0-10>] [--budget-usd <n>] [--seed <n>]
-  nexo optimize list
-  nexo optimize show <id> [--diff]
-  nexo optimize approve <id>               promote the best candidate (refused on weak evidence)
-  nexo optimize rollback <id>              reactivate the version an approval replaced
   nexo learn [--retry]                     run pending learn jobs (--retry: failed ones with attempts left too)
   nexo memory list [--scope user|global|skill:<name>] [--type fact|preference|lesson|workflow] [--all]
   nexo memory add <text...> [--scope …] [--type …] [--importance 0..1]

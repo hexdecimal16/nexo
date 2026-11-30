@@ -104,11 +104,10 @@ export const ConfigSchema = Type.Object(
 			{
 				perRunUsd: Usd,
 				perSessionUsd: Usd,
-				/** Share of the session cap one chat turn may spend (0 to 1); CLI runs, scoring and optimization use perRunUsd. */
+				/** Share of the session cap one chat turn may spend (0 to 1); CLI runs and scoring use perRunUsd. */
 				perTurnShare: Type.Number({ exclusiveMinimum: 0, maximum: 1 }),
 				dailyUsd: Usd,
 				monthlyUsd: Usd,
-				optimDefaultUsd: Usd,
 				escalationCutoff: Type.Number({ minimum: 0, maximum: 1 }),
 				estimateOutputTokens: Type.Integer({ minimum: 1 }),
 			},
@@ -217,39 +216,6 @@ export const ConfigSchema = Type.Object(
 			},
 			{ additionalProperties: false },
 		),
-		optimize: Type.Object(
-			{
-				/** Fewest eval cases an optimization starts with (spec §8.2.1). */
-				minCases: Type.Integer({ minimum: 3 }),
-				/** Iterations without a new Pareto member before the loop stops. */
-				patience: Type.Integer({ minimum: 1 }),
-				/** Lowest judge Cohen's κ that lets judge-only evidence promote a candidate. */
-				minJudgeKappa: Type.Number({ minimum: -1, maximum: 1 }),
-				/** Model tier that writes candidate edits. Edit quality barely depends on model size, so s1 is the default. */
-				reflectionTier: Type.Union([Type.Literal("s1"), Type.Literal("s2")]),
-				/** Largest drop in one holdout case's quality that a promoted candidate may have; a larger drop, or a lower holdout mean, reverts to the base version. */
-				maxCaseDrop: Type.Number({ minimum: 0, maximum: 1 }),
-				/** Embedding cosine at or above which a reflected text counts as a near-duplicate of a candidate and is skipped before any rollout. */
-				noveltySimilarity: Type.Number({ exclusiveMinimum: 0, maximum: 1 }),
-				/** How strongly a parent's child count lowers its chance of being sampled again (0 turns the penalty off). */
-				offspringAlpha: Type.Number({ minimum: 0, maximum: 10 }),
-				/** Mining proposed eval cases from unreviewed runs (design §3). */
-				mine: Type.Object(
-					{
-						days: Type.Integer({ minimum: 1 }),
-						maxRuns: Type.Integer({ minimum: 10, maximum: 5000 }),
-						minCluster: Type.Integer({ minimum: 2 }),
-						maxNew: Type.Integer({ minimum: 1 }),
-						cosine: Type.Number({ exclusiveMinimum: 0, maximum: 1 }),
-						jaccard: Type.Number({ exclusiveMinimum: 0, maximum: 1 }),
-					},
-					{ additionalProperties: false },
-				),
-				/** `nexo optimize climb` (design §4). */
-				climb: Type.Object({ guards: Type.Integer({ minimum: 0, maximum: 10 }) }, { additionalProperties: false }),
-			},
-			{ additionalProperties: false },
-		),
 		telemetry: Type.Optional(LooseSection),
 		ui: Type.Optional(LooseSection),
 	},
@@ -282,7 +248,6 @@ export const DEFAULT_CONFIG: Omit<NexoConfig, "models"> = {
 		perTurnShare: 0.2,
 		dailyUsd: 10,
 		monthlyUsd: 150,
-		optimDefaultUsd: 5,
 		escalationCutoff: 0.8,
 		estimateOutputTokens: 4096,
 	},
@@ -304,5 +269,4 @@ export const DEFAULT_CONFIG: Omit<NexoConfig, "models"> = {
 	redaction: { patterns: [] },
 	memory: { enabled: true, maxTokens: 1500, weights: { relevance: 1, importance: 0.5, recency: 0.3 }, tauDays: 14, topK: 20, minRelevance: 0 },
 	learning: { enabled: true, maxPlaybookItems: 50, perJobUsd: 0.15, staleMinutes: 10, drainAfterRunMs: 30_000 },
-	optimize: { minCases: 10, patience: 5, minJudgeKappa: 0.6, reflectionTier: "s1", maxCaseDrop: 0.2, noveltySimilarity: 0.98, offspringAlpha: 0.5, mine: { days: 30, maxRuns: 500, minCluster: 3, maxNew: 3, cosine: 0.8, jaccard: 0.5 }, climb: { guards: 2 } },
 };

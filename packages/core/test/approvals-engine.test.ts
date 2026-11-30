@@ -6,8 +6,7 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { ensureManualArtifact, insertCandidateArtifact } from "@nexo/store";
-import { createEngine, createEngineEnv, DEFAULT_SYSTEM_PROMPT, type EngineEvent, executeRun, RunBudget } from "../src/index.ts";
+import { createEngine, type EngineEvent } from "../src/index.ts";
 import { makeEnv } from "./helpers.ts";
 
 /** Agent replies in order; calls whose system prompt is the approver's get `approver` replies instead. */
@@ -197,20 +196,4 @@ describe("approvals in the engine", () => {
 		expect(seen).toContain(`<project>\\n${repo}\\n</project>`);
 	});
 
-	it("optimization rollouts never use session rules or the approver", async () => {
-		const env = makeEnv({ config: { tools: { policy: { bash: "ask" }, autoApprove: "on" } } });
-		const s = script(env, [bashCall("npm run test"), fauxAssistantMessage("done")], ['{"decision":"allow","reason":"x"}']);
-		const nowIso = new Date().toISOString();
-		const base = ensureManualArtifact(env.deps.db, "system_prompt", "default", DEFAULT_SYSTEM_PROMPT, nowIso);
-		const candidate = insertCandidateArtifact(env.deps.db, "system_prompt", "default", `${DEFAULT_SYSTEM_PROMPT}\nBe brief.`, base.id, nowIso);
-		const result = await executeRun(createEngineEnv(env.deps), {
-			request: { instruction: "test", sessionRules: () => [{ tool: "bash", kind: "prefix", value: "npm run test" }], autoApprove: true },
-			budget: new RunBudget(0.5),
-			rollout: { optimRunId: "01OPTIMAPPROVE", runsRoot: join(env.home, "optim", "01OPTIMAPPROVE", "rollouts"), candidate },
-		});
-		expect(s.approverCalls()).toBe(0);
-		const spans = listSpans(env.deps.db, result.trajectoryId as string);
-		expect(spans.some((x) => x.kind === "approval")).toBe(false);
-		expect(spans.find((x) => x.kind === "tool_call" && x.name === "bash")?.attrs.approvedBy).toBeUndefined();
-	});
 });

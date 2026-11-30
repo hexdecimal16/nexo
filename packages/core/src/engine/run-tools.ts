@@ -21,15 +21,11 @@ export interface RunToolsInput {
 	leases: FileLeases;
 	changeTracker: ChangeTracker | null;
 	sessionId: string | null;
-	/** True for an optimization rollout: no wikis, no ask_user. */
-	rollout: boolean;
 	/** Explore-mode subagent: read-only tools only. */
 	exploreOnly: boolean;
 	/** What extra tool factories (the spawn tool) get. */
 	toolCtx: RunToolContext;
 	extraToolFactories: readonly ExtraToolsFactory[];
-	/** Descriptions that replace a tool's own. */
-	descriptionOverrides: ReadonlyMap<string, string>;
 	/** How load_skill serves a skill: the version in use, what loading it does and what is appended to it. */
 	loadSkill: Omit<LoadSkillToolOptions, "catalog">;
 	/** Called with the tools of a deferred MCP server the agent attached, ready to add to the run. */
@@ -42,13 +38,9 @@ export interface RunToolsInput {
  * them, so their tool definitions stay out of runs that never use them.
  */
 export async function buildRunTools(input: RunToolsInput): Promise<AgentTool<any>[]> {
-	const { env, runDir, sessionId, descriptionOverrides } = input;
+	const { env, runDir, sessionId } = input;
 	const { deps } = env;
 	const { config, db } = deps;
-	const described = (t: AgentTool<any>): AgentTool<any> => {
-		const description = descriptionOverrides.get(t.name);
-		return description === undefined ? t : { ...t, description };
-	};
 	const tools: AgentTool<any>[] = [
 		...createBuiltinTools({
 			workspaceRoot: input.workspace,
@@ -58,7 +50,7 @@ export async function buildRunTools(input: RunToolsInput): Promise<AgentTool<any
 			bashTimeoutMs: config.tools.bashTimeoutMs,
 			nexoHome: deps.paths.home,
 			...(input.sharedWorkspace ? {} : { runWorkspace: runDir.workspaceDir }),
-			...(input.rollout ? {} : { wikiRoots: [deps.paths.homeRoot] }),
+			wikiRoots: [deps.paths.homeRoot],
 			toolOutputsDir: runDir.toolOutputsDir,
 			// Large-output pointers in a session's history name files saved by earlier turns' runs.
 			earlierToolOutputsDirs: sessionId
@@ -74,14 +66,14 @@ export async function buildRunTools(input: RunToolsInput): Promise<AgentTool<any
 		...(deps.fetch ? { fetch: deps.fetch } : {}),
 	});
 	if (webSearchTool) tools.push(webSearchTool);
-	// ask_user only where someone can answer: a root run (not a rollout) whose prompter is interactive and implements ask.
-	// Headless, eval and optimize runs never see it, so they cannot block waiting on a person.
-	if (input.depth === 0 && !input.rollout && deps.prompter.interactive && deps.prompter.ask) tools.push(createAskUserTool({ prompter: deps.prompter }));
+	// ask_user only where someone can answer: a root run whose prompter is interactive and implements ask. Headless runs
+	// never see it, so they cannot block waiting on a person.
+	if (input.depth === 0 && deps.prompter.interactive && deps.prompter.ask) tools.push(createAskUserTool({ prompter: deps.prompter }));
 	for (const factory of input.extraToolFactories) tools.push(...factory(input.toolCtx));
 	const deferredMcp = deps.mcp ? Object.entries(config.mcp.servers).filter(([, server]) => server.deferred === true).map(([name]) => name) : [];
 	if (deps.mcp) tools.push(...(await deps.mcp.tools(deferredMcp.length > 0 ? { except: deferredMcp } : undefined)));
 	if (deps.mcp && deferredMcp.length > 0) {
-		tools.push(createAttachMcpTool({ hub: deps.mcp, servers: deferredMcp, onAttach: (added) => input.onMcpAttach(added.map((t) => withToolErrorCodes(described(t)))) }));
+		tools.push(createAttachMcpTool({ hub: deps.mcp, servers: deferredMcp, onAttach: (added) => input.onMcpAttach(added.map((t) => withToolErrorCodes(t))) }));
 	}
-	return tools.filter((t) => !input.exploreOnly || EXPLORE_TOOLS.has(t.name)).map(described).map(withToolErrorCodes);
+	return tools.filter((t) => !input.exploreOnly || EXPLORE_TOOLS.has(t.name)).map(withToolErrorCodes);
 }

@@ -13,7 +13,6 @@ import {
 import type { McpHub } from "@nexo/mcp";
 import { formatSkillIndex, type SkillCatalog } from "@nexo/skills";
 import {
-	type ArtifactRow,
 	type Db,
 	enqueueLearnJob,
 	getActiveArtifact,
@@ -63,7 +62,7 @@ import { KIRO_P_PROVIDER, KIRO_P_REUSE_META } from "../providers/kiro-p.ts";
 import { type ApiKeyResolver, createGatedStreamFn } from "./provider-gate.ts";
 import { Recorder } from "./recorder.ts";
 import { RunCost } from "./run-cost.ts";
-import { type ArtifactSource, effectiveSkill, type RunArtifacts, type RunModels, resolveRunModels, resolveSharedWorkspace, snapshotArtifacts } from "./run-setup.ts";
+import { type ArtifactSource, type RunArtifacts, type RunModels, resolveRunModels, resolveSharedWorkspace, skillVersion, snapshotArtifacts } from "./run-setup.ts";
 import { buildRunTools } from "./run-tools.ts";
 import { RunTrace, saveImages } from "./run-trace.ts";
 import { Steering } from "./steering.ts";
@@ -214,7 +213,7 @@ export interface RunRequest {
 	turnIndex?: number;
 	/**
 	 * A previous turn's workspace: a root run without `workspace` starts with a copy of `dir` in its own `workspace/`,
-	 * recorded as run.json `workspaceFrom`. Ignored with `workspace`, for subagents and for rollouts.
+	 * recorded as run.json `workspaceFrom`. Ignored with `workspace` and for subagents.
 	 */
 	workspaceFrom?: { runId: string; dir: string };
 	/**
@@ -301,24 +300,9 @@ export interface ParentLink {
 	changeTracker: ChangeTracker | null;
 	parentRemainingFraction: number;
 	sessionId: string | null;
-	optimRunId: string | null;
 	/** The spawn task id this child runs, for display. */
 	taskId?: string;
-	/** The rollout's candidate, so subagents use it too. */
-	rolloutCandidate: ArtifactRow | null;
-	approvals: RunApprovals | null;
-}
-
-/** Makes a root run an optimization rollout (spec §8.2): isolated, charged to the optimization, never learned from. */
-export interface RolloutOptions {
-	/** The optimization; recorded on the run and its run.json, and spend is also charged to `optim:<id>`. */
-	optimRunId: string;
-	/** Where the rollout's run directory is created (`~/.nexo/optim/<id>/rollouts`). */
-	runsRoot: string;
-	/** The candidate version the run uses instead of the version a normal run would use for its kind and name. */
-	candidate: ArtifactRow;
-	/** The case's reference answer and feedback, shown to the run's scorers. */
-	reference?: string;
+	approvals: RunApprovals;
 }
 
 export interface ExecuteInput {
@@ -335,8 +319,6 @@ export interface ExecuteInput {
 	memoryContext?: RunMemoryContext;
 	/** Called with what retrieval at run start chose (not called when `memoryContext` was given). */
 	onMemoryContext?: (context: RunMemoryContext) => void;
-	/** Set for an optimization rollout (root runs only). */
-	rollout?: RolloutOptions;
 }
 
 /** Context handed to extra tool factories (the spawn tool) for the run being built. */
@@ -356,9 +338,7 @@ export interface RunToolContext {
 	/** `approvalUsd` is the child's approver spend, reported apart from its budgeted cost. */
 	addChildCost: (usd: number, unknown: boolean, approvalUsd?: number) => void;
 	sessionId: string | null;
-	optimRunId: string | null;
-	rolloutCandidate: ArtifactRow | null;
-	approvals: RunApprovals | null;
+	approvals: RunApprovals;
 }
 
 export type ExtraToolsFactory = (ctx: RunToolContext) => AgentTool<any>[];
@@ -460,21 +440,16 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 	const { request, budget, parent } = input;
 	const depth = parent ? parent.depth : 0;
 	const sessionId = parent ? parent.sessionId : (request.sessionId ?? null);
-	const rollout = parent ? undefined : input.rollout;
-	const rolloutCandidate = parent ? parent.rolloutCandidate : (rollout?.candidate ?? null);
-	const optimRunId = parent ? parent.optimRunId : (rollout?.optimRunId ?? null);
-	/** Session rules and auto mode: from the request for a root run, inherited by subagents, none for rollouts. */
-	const approvals: RunApprovals | null = rollout
-		? null
-		: parent
-			? parent.approvals
-			: {
-					sessionRules: request.sessionRules ?? (() => []),
-					...(request.addSessionRule ? { addSessionRule: request.addSessionRule } : {}),
-					auto: request.autoApprove ?? config.tools.autoApprove === "on",
-					allowAll: request.allowAll ?? false,
-					userRequest: request.instruction,
-				};
+	/** Session rules and auto mode: from the request for a root run, inherited by subagents. */
+	const approvals: RunApprovals = parent
+		? parent.approvals
+		: {
+				sessionRules: request.sessionRules ?? (() => []),
+				...(request.addSessionRule ? { addSessionRule: request.addSessionRule } : {}),
+				auto: request.autoApprove ?? config.tools.autoApprove === "on",
+				allowAll: request.allowAll ?? false,
+				userRequest: request.instruction,
+			};
 
 	// Resolve skill, model and workspace before creating anything on disk.
 	const skill = request.skill ? deps.skills.skills.get(request.skill) : undefined;
@@ -491,9 +466,8 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 	let runDir: RunDir;
 	try {
 		models = resolveRunModels(env, request, budget, parent, skill);
-		// A rollout always works in its own run workspace, never in a --workspace directory.
-		sharedWorkspace = rollout ? null : resolveSharedWorkspace(request, parent);
-		runDir = parent ? parent.runDir.child(runId) : RunDir.create(rollout?.runsRoot ?? deps.paths.runs, runId, deps.redact);
+		sharedWorkspace = resolveSharedWorkspace(request, parent);
+		runDir = parent ? parent.runDir.child(runId) : RunDir.create(deps.paths.runs, runId, deps.redact);
 	} catch (error) {
 		return failedResult(deps.redact, error);
 	}
@@ -508,7 +482,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 	const cost = new RunCost({
 		budget,
 		overrides: config.pricingOverrides,
-		ledger: (usd) => recordSpend(db, rootRunId, usd, now(), sessionId, optimRunId),
+		ledger: (usd) => recordSpend(db, rootRunId, usd, now(), sessionId),
 		onCharged: (call) => emit({ type: "llm_end", runId, depth, ...call }),
 	});
 	const budgetError = () => budgetExhaustedError(budget, input.budgetLimit ?? "run", sessionId !== null && !parent);
@@ -531,7 +505,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 	const startPlaybookSection = skill && startPlaybook?.content.trim() ? playbookSection(skill.name, listPlaybookItems(db, skill.name)) : "";
 	/** Memories injected at run start; load_skill adds the skill memories it shows. */
 	let memoryContext: RunMemoryContext = emptyMemoryContext();
-	const artifactSource: ArtifactSource = { db, redact: deps.redact, rolloutCandidate };
+	const artifactSource: ArtifactSource = { db, redact: deps.redact };
 
 	const recorder = new Recorder({ db, runDir, runId, now, redact: deps.redact });
 	const runJson = (status: RunStatus, output: string, error: ErrorPayload | null): RunJson => {
@@ -560,7 +534,6 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			...(parent ? {} : { sessionId, turnIndex: request.turnIndex ?? null }),
 			...(scoreRows.length > 0 ? { scores: scoreRows } : {}),
 			escalations: escalation?.count ?? 0,
-			...(optimRunId ? { optimRunId } : {}),
 			...(workspaceFrom ? { workspaceFrom } : {}),
 		};
 	};
@@ -571,7 +544,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 		if (!parent && sharedWorkspace) changeTracker = createChangeTracker(sharedWorkspace, runDir.changesDir, (s) => deps.redact(s));
 		// A session turn continues from the previous turn's files.
 		const from = request.workspaceFrom;
-		if (from && !parent && !sharedWorkspace && !rollout) {
+		if (from && !parent && !sharedWorkspace) {
 			workspaceFrom = { runId: from.runId, bytes: await runDir.copyIntoWorkspace(from, { signal: input.signal }) };
 		}
 		artifacts = snapshotArtifacts({
@@ -609,7 +582,6 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			error: null,
 			sessionId: parent ? null : sessionId,
 			turnIndex: parent ? null : (request.turnIndex ?? null),
-			optimRunId,
 		});
 	} catch (caught) {
 		const setupStatus: RunStatus = input.signal?.aborted ? "aborted" : "failed";
@@ -721,7 +693,6 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			leases,
 			changeTracker,
 			sessionId,
-			rollout: rollout !== undefined,
 			exploreOnly: request.exploreOnly === true,
 			toolCtx: {
 				env,
@@ -738,16 +709,12 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 				recordTaskGraph: (record) => taskGraphs.push(record),
 				addChildCost: (usd, unknown, approvalUsd = 0) => cost.addChild(usd, unknown, approvalUsd),
 				sessionId,
-				optimRunId,
-				rolloutCandidate,
 				approvals,
 			},
 			extraToolFactories,
-			descriptionOverrides: artifacts.toolDescriptionOverrides,
 			loadSkill: {
-				// Records the version in use (sourced, promoted or the rollout's candidate) and serves its body.
-				resolve: (s) => effectiveSkill(artifactSource, s, now().toISOString()).skill,
 				onLoad: (s) => {
+					skillVersion(artifactSource, s, now().toISOString());
 					runDir.writeArtifact(`skills/${s.name}/SKILL.md`, s.content);
 					esc.onSkillLoaded(s);
 				},
@@ -776,10 +743,10 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			plannerPrompt: tools.some((t) => t.name === "spawn") ? artifacts.plannerPrompt : null,
 			webSearch: tools.some((t) => t.name === "web_search"),
 			workspace,
-			...(rollout ? {} : { wikisDir: deps.paths.homeRoot }),
+			wikisDir: deps.paths.homeRoot,
 			skillIndex: formatSkillIndex(deps.skills),
-			...(rollout ? {} : { environment: environmentBlock({ ...(request.projectDir ? { projectDir: request.projectDir } : {}), now: new Date(), workspaceShared: sharedWorkspace !== null, ...(process.env.SHELL ? { shell: process.env.SHELL } : {}) }) }),
-			...(request.projectDir && !rollout ? { projectInstructions: loadProjectInstructions(request.projectDir, config.instructions).block } : {}),
+			environment: environmentBlock({ ...(request.projectDir ? { projectDir: request.projectDir } : {}), now: new Date(), workspaceShared: sharedWorkspace !== null, ...(process.env.SHELL ? { shell: process.env.SHELL } : {}) }),
+			...(request.projectDir ? { projectInstructions: loadProjectInstructions(request.projectDir, config.instructions).block } : {}),
 			activeSkill: runSkill
 				? { name: runSkill.name, body: startPlaybookSection ? `${runSkill.body}\n\n${startPlaybookSection}` : runSkill.body }
 				: undefined,
@@ -809,8 +776,8 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 		}
 
 		// The approver treats the git repository the session was launched in like the workspace (git can revert changes there).
-		const approverProject = approvals?.auto && request.projectDir ? gitProjectRoot(request.projectDir) : null;
-		const classify: ApprovalClassify | null = approvals?.auto
+		const approverProject = approvals.auto && request.projectDir ? gitProjectRoot(request.projectDir) : null;
+		const classify: ApprovalClassify | null = approvals.auto
 			? createApprovalClassifier({
 					env,
 					recorder,
@@ -977,11 +944,10 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 						runDir: runDir.root,
 						workspace,
 						trajectory: summarizeSpans(listSpans(db, runId)),
-						...(rollout?.reference ? { reference: rollout.reference } : {}),
 					};
 					const active = esc.active;
 					// The self-check only feeds escalation, so it is skipped when an escalation could not happen anyway.
-					const selfCheck = selfCheckOn && !optimRunId && esc.block() === null ? await runSelfCheck(scoring, active.model, active.resolved.effort, active.resolved.role ?? "custom", scoreInput) : null;
+					const selfCheck = selfCheckOn && esc.block() === null ? await runSelfCheck(scoring, active.model, active.resolved.effort, active.resolved.role ?? "custom", scoreInput) : null;
 					latestScores = await runScoringRound(scoring, plan, scoreInput, round);
 					scoreRows.push(...latestScores);
 					const judge = latestScores.find((r) => r.scorerType === "llm_judge" && r.status === "ok");
@@ -991,8 +957,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 						judgeScore: judge?.value ?? null,
 					});
 					const first = signals[0];
-					// A rollout's quality is its single scoring round: an S2 continuation would be prompted with judge rationales written against the case reference.
-					if (!first || optimRunId || input.signal?.aborted) break;
+					if (!first || input.signal?.aborted) break;
 					const combined: EscalationSignal = { trigger: first.trigger, reason: signals.map((x) => x.reason).join("; ") };
 					// A continuation that fails or runs out of budget keeps the answer that was scored, and the model that wrote it;
 					// an abort still aborts the run.
@@ -1086,8 +1051,8 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 		}),
 	);
 	// Online learning (spec §7.1 step 6, §8.1): a root run that was not interrupted gets a reflect job; it runs later, in a
-	// worker. Optimization rollouts are never learned from.
-	if (!parent && !optimRunId && config.learning.enabled && status !== "aborted") {
+	// worker.
+	if (!parent && config.learning.enabled && status !== "aborted") {
 		attempt("enqueueing the learn job", () => enqueueLearnJob(db, { runId, trigger: "run_end" }, now().toISOString()));
 	}
 	attempt("run_end event", () => emit({ type: "run_end", runId, depth, status, costUsd: totalCost, ...(error ? { error: { code: error.code, message: deps.redact(error.message) } } : {}) }));

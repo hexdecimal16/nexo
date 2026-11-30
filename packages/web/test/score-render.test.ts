@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Escalation, JudgeCalibrationResponse, Score } from "../public/lib/api-types.ts";
-import { renderCalibration } from "../public/lib/judge-view.ts";
+import type { Escalation, Score } from "../public/lib/api-types.ts";
 import { renderEscalations, renderScoreCell, renderScores } from "../public/lib/score-view.ts";
 
 const XSS = `<img src=x onerror="alert(1)"><script>alert('x')</script>\``;
@@ -104,35 +103,6 @@ describe("score views", () => {
 		expect(detailed).toContain("blocked: ");
 		expect(detailed).toContain("continuation failed: <strong>MODEL_FAILED</strong>");
 		expect(renderEscalations([]).value).toContain("stayed on its model");
-	});
-});
-
-describe("calibration view", () => {
-	const data: JudgeCalibrationResponse = {
-		judgeKey: "google/gemini-x",
-		warnings: [`Judge ${XSS}`],
-		current: { cases: 4, agreements: 3, accuracy: 0.75, kappa: 0.5, matrix: { bothPass: 2, judgePassHumanFail: 1, judgeFailHumanPass: 0, bothFail: 1 } },
-		history: [{ id: "c1", judgeKey: "google/gemini-x", cases: 4, agreements: 3, accuracy: 0.75, kappa: 0.5, matrix: { bothPass: 2, judgePassHumanFail: 1, judgeFailHumanPass: 0, bothFail: 1 }, createdAt: "2026-10-11T00:00:00.000Z" }],
-		disagreements: [{ runId: "r&1", instruction: XSS, judgePassed: true, verdict: "not_done", comment: "missed" }],
-	};
-
-	it("shows agreement, kappa, the matrix, history and linked disagreements, escaped", () => {
-		const markup = renderCalibration(data).value;
-		expectInert(markup);
-		expect(markup).toContain("accuracy 75.0%");
-		expect(markup).toContain("Cohen's κ 0.500");
-		expect(markup.replace(/<[^>]+>/g, "")).toContain("4 cases · accuracy 75.0% · Cohen's κ 0.500");
-		expect(markup).toContain("<th>judge pass</th><td class=\"num\">2</td><td class=\"num\">1</td>");
-		expect(markup).toContain('href="/run.html?id=r%261"');
-		expect(markup).toContain("same-family judge");
-	});
-
-	it("explains the empty states", () => {
-		const empty = renderCalibration({ judgeKey: null, warnings: [], current: null, history: [], disagreements: [] }).value;
-		expect(empty).toContain("No judge is configured");
-		expect(empty).toContain("nexo eval judge");
-		expect(empty).toContain("agrees with every human verdict");
-		expect(renderCalibration({ ...data, current: { ...data.current!, cases: 0 } }).value).toContain("No run has both a score from this judge and a human verdict yet");
 	});
 });
 

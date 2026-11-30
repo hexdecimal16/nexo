@@ -4,7 +4,6 @@ import { NexoError, type Redactor } from "@nexo/telemetry";
 import { type Db, transaction } from "./db.ts";
 import { invalidRequest, runNotFound } from "./errors.ts";
 import { newId } from "./ids.ts";
-import { syncJudgeDisagreement } from "./judge-calibration.ts";
 import { enqueueLearnJob } from "./learn-jobs.ts";
 import { addMemory, MAX_MEMORY_CHARS, type MemoryRow } from "./memories.ts";
 import { getRun, type RunRow } from "./runs.ts";
@@ -83,8 +82,7 @@ export function isVerdict(value: unknown): value is Verdict {
 
 /**
  * Validates and stores a human verdict for a finished run, then mirrors the latest verdict into the run's run.json
- * (`humanVerdict`) when the directory still exists. A verdict that disagrees with the run's judge verdict stores a
- * `judge_rubric` eval case (`syncJudgeDisagreement`). Throws INVALID_REQUEST (bad verdict or comment), NOT_FOUND (unknown
+ * (`humanVerdict`) when the directory still exists. Throws INVALID_REQUEST (bad verdict or comment), NOT_FOUND (unknown
  * run) or CONFLICT (run still running).
  */
 export function recordFeedback(db: Db, input: FeedbackInput): FeedbackRow {
@@ -113,7 +111,7 @@ export function recordFeedback(db: Db, input: FeedbackInput): FeedbackRow {
 		comment: input.redact(comment.trim()),
 		createdAt: input.nowIso,
 	};
-	// The verdict, its eval case, the human lesson and the learn job are stored together or not at all.
+	// The verdict, the human lesson and the learn job are stored together or not at all.
 	transaction(db, () => {
 		db.prepare("INSERT INTO feedback (id, run_id, verdict, comment, created_at) VALUES (?, ?, ?, ?, ?)").run(
 			row.id,
@@ -122,7 +120,6 @@ export function recordFeedback(db: Db, input: FeedbackInput): FeedbackRow {
 			row.comment,
 			row.createdAt,
 		);
-		syncJudgeDisagreement(db, run.id, input.nowIso);
 		if (input.learn) {
 			if (row.verdict === "not_done") storeHumanLesson(db, run, row.comment, input.redact, input.nowIso);
 			enqueueLearnJob(db, { runId: run.id, trigger: "feedback" }, input.nowIso);

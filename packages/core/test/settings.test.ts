@@ -294,14 +294,6 @@ describe("config settings", () => {
 			"memory.maxTokens",
 			"models.judge",
 			"scoring.judge",
-			"budgets.optimDefaultUsd",
-			"optimize.reflectionTier",
-			"optimize.maxCaseDrop",
-			"optimize.minCases",
-			"optimize.patience",
-			"optimize.minJudgeKappa",
-			"optimize.noveltySimilarity",
-			"optimize.offspringAlpha",
 		]);
 		for (const s of byKey.values()) expect(s.description.length).toBeGreaterThan(0);
 		expect(settings.getSetting("budgets.monthlyUsd").value).toBe(150);
@@ -715,34 +707,20 @@ describe("judge, scoring and learning settings", () => {
 		expect(settings.resetSetting("learning.perJobUsd")).toMatchObject({ value: 0.15, source: "default" });
 	});
 
-	it("sets, resets and bounds the optimization settings like the schema", () => {
+	it("drops the removed optimizer settings from older config files", () => {
 		const f = fixture();
+		const models = { s1: { provider: "faux", id: "fast" }, s2: { provider: "faux", id: "slow" } };
+		writeJson(f.paths.config, { models, budgets: { dailyUsd: 7, optimDefaultUsd: 2.5 }, optimize: { patience: 3, minJudgeKappa: 0.75 } });
+		// A project config used to be refused for setting optimize.minJudgeKappa; now the key is ignored.
+		writeJson(join(f.cwd, ".nexo", "config.json"), { optimize: { minJudgeKappa: -1 } });
 		const settings = createSettings(f.options());
-		const keys = ["budgets.optimDefaultUsd", "optimize.minCases", "optimize.patience", "optimize.minJudgeKappa"] as const;
-		const defaults = [5, 10, 5, 0.6];
-		keys.forEach((key, i) => expect(settings.getSetting(key)).toMatchObject({ value: defaults[i], source: "default" }));
-		const good = ["2.5", "3", "1", "-1"];
-		keys.forEach((key, i) => expect(settings.setSettingFromString(key, good[i] as string)).toMatchObject({ value: Number(good[i]), source: "user" }));
-		expect(settings.setSettingFromString("optimize.minJudgeKappa", "1")).toMatchObject({ value: 1 });
-		expect(settings.setSettingFromString("optimize.minJudgeKappa", "0.75")).toMatchObject({ value: 0.75 });
-		const written = { budgets: { optimDefaultUsd: 2.5 }, optimize: { minCases: 3, patience: 1, minJudgeKappa: 0.75 } };
-		expect(read(f)).toEqual(written);
-		for (const [key, bad] of [
-			["optimize.minCases", "2"],
-			["optimize.minCases", "abc"],
-			["optimize.patience", "0"],
-			["optimize.patience", "1.5"],
-			["optimize.minJudgeKappa", "1.01"],
-			["optimize.minJudgeKappa", "-1.5"],
-			["optimize.minJudgeKappa", "abc"],
-			["budgets.optimDefaultUsd", "0"],
-			["budgets.optimDefaultUsd", "abc"],
-		] as const) {
-			expectCode(() => settings.setSettingFromString(key, bad), "INVALID_REQUEST");
-		}
-		expect(read(f)).toEqual(written);
-		keys.forEach((key, i) => expect(settings.resetSetting(key)).toMatchObject({ value: defaults[i], source: "default" }));
-		expect(read(f)).toEqual({});
+		const { config } = settings.loadConfig();
+		expect(config.budgets.dailyUsd).toBe(7);
+		expect("optimize" in config).toBe(false);
+		expect("optimDefaultUsd" in config.budgets).toBe(false);
+		expectCode(() => settings.getSetting("optimize.patience"), "INVALID_REQUEST");
+		settings.setSettingFromString("budgets.monthlyUsd", "200");
+		expect(read(f)).toEqual({ models, budgets: { dailyUsd: 7, monthlyUsd: 200 } });
 	});
 
 	it("bases the judge guards on the user config alone, not the project config", () => {

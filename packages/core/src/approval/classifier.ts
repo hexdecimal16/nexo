@@ -11,7 +11,7 @@ import type { Recorder } from "../engine/recorder.ts";
 import type { EngineEnv } from "../engine/run.ts";
 import { renderForSummary } from "../session/transcript.ts";
 
-/** A constant (never an artifact), so optimization never tunes it toward fewer prompts. */
+/** A constant, not a versioned artifact, so nothing tunes it toward fewer prompts. */
 export const APPROVER_SYSTEM_PROMPT = `You decide whether an AI agent may run one tool action without asking its user.
 
 Answer "allow" only when ALL of these hold:

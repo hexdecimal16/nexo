@@ -7,7 +7,6 @@ export interface NexoPaths {
 	db: string;
 	runs: string;
 	sessions: string;
-	optim: string;
 	logs: string;
 	skills: string;
 	config: string;
@@ -24,7 +23,6 @@ export function resolveNexoPaths(env: NodeJS.ProcessEnv = process.env): NexoPath
 		db: join(home, "nexo.db"),
 		runs: join(home, "runs"),
 		sessions: join(home, "sessions"),
-		optim: join(home, "optim"),
 		logs: join(home, "logs"),
 		skills: join(home, "skills"),
 		config: join(home, "config.json"),
@@ -35,5 +33,5 @@ export function resolveNexoPaths(env: NodeJS.ProcessEnv = process.env): NexoPath
 }
 
 export function ensureNexoDirs(paths: NexoPaths): void {
-	for (const dir of [paths.home, paths.runs, paths.sessions, paths.optim, paths.logs, paths.skills, paths.homeRoot]) mkdirSync(dir, { recursive: true });
+	for (const dir of [paths.home, paths.runs, paths.sessions, paths.logs, paths.skills, paths.homeRoot]) mkdirSync(dir, { recursive: true });
 }

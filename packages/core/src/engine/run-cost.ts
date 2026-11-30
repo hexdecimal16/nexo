@@ -14,7 +14,7 @@ export interface ChargedCall {
 export interface RunCostDeps {
 	budget: RunBudget;
 	overrides: NexoConfig["pricingOverrides"];
-	/** Writes spend to the spend ledgers (the root run, its session and optimization, the day and the month). */
+	/** Writes spend to the spend ledgers (the root run, its session, the day and the month). */
 	ledger: (usd: number) => void;
 	/** Called after each model call `chargeCall` charged. */
 	onCharged?: (call: ChargedCall) => void;

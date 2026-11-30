@@ -2,10 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type Db, insertRun, insertScore, insertSpan, openDb, recordCalibration, recordFeedback, RunDir, type RunRow } from "@nexo/store";
+import { type Db, insertRun, insertScore, insertSpan, openDb, recordFeedback, RunDir, type RunRow } from "@nexo/store";
 import { createRedactor } from "@nexo/telemetry";
 import { runRow, scoreRow, spanRow } from "../../store/test/fixtures.ts";
-import type { JudgeCalibrationResponse, RunDetailResponse, RunListResponse } from "../public/lib/api-types.ts";
+import type { RunDetailResponse, RunListResponse } from "../public/lib/api-types.ts";
 import { startWebServer, type WebServer } from "../src/index.ts";
 import { raw } from "./http.ts";
 
@@ -13,7 +13,6 @@ const JUDGE = "google/gemini-x";
 let home: string;
 let db: Db;
 let server: WebServer;
-let bare: WebServer;
 let judged: RunRow;
 let unscored: RunRow;
 
@@ -51,14 +50,11 @@ beforeAll(async () => {
 	spanAt("verify_fail", { trigger: "verify_fail", reason: "check failed", phase: "end_of_run", applied: true, blockedBy: null, from: "faux/fast", to: "faux/slow", continuationError: { code: "INTERNAL", message: "continuation ended failed" } }, "2026-10-10T10:00:07.000Z");
 	spanAt("stagnation", { trigger: "stagnation", reason: "same", phase: "mid_run", applied: true, blockedBy: null, from: "a", to: "b", continuationError: { code: 5, message: "x" } }, "2026-10-10T10:00:08.000Z");
 	recordFeedback(db, { runId: judged.id, verdict: "not_done", comment: "still wrong", nowIso: "2026-10-11T00:00:00.000Z", redact });
-	recordCalibration(db, JUDGE, "2026-10-11T00:01:00.000Z");
-	server = await startWebServer({ db, redact, port: 0, judge: { key: JUDGE, warnings: ["Judge google/gemini-x is from the same model family"] } });
-	bare = await startWebServer({ db, redact, port: 0 });
+	server = await startWebServer({ db, redact, port: 0 });
 });
 
 afterAll(async () => {
 	await server.close();
-	await bare.close();
 	db.close();
 	rmSync(home, { recursive: true, force: true });
 });
@@ -92,26 +88,5 @@ describe("scores in the runs API", () => {
 		expect(detail.judgeDisagrees).toBe(true);
 		const plain = (await raw(server.port, `/api/runs/${unscored.id}`)).json() as RunDetailResponse;
 		expect(plain).toMatchObject({ scores: [], escalations: [], judgeDisagrees: false });
-	});
-});
-
-describe("GET /api/judge/calibration", () => {
-	it("returns the configured judge, its warnings, live agreement, stored results and disagreements", async () => {
-		const res = await raw(server.port, "/api/judge/calibration");
-		expect(res.status).toBe(200);
-		const body = res.json() as JudgeCalibrationResponse;
-		expect(body.judgeKey).toBe(JUDGE);
-		expect(body.warnings).toEqual(["Judge google/gemini-x is from the same model family"]);
-		expect(body.current).toMatchObject({ cases: 1, agreements: 0, accuracy: 0, matrix: { judgePassHumanFail: 1 } });
-		expect(body.history).toEqual([expect.objectContaining({ judgeKey: JUDGE, cases: 1 })]);
-		expect(body.disagreements).toEqual([expect.objectContaining({ runId: judged.id, judgePassed: true, verdict: "not_done", comment: "still wrong" })]);
-	});
-
-	it("works without a configured judge and refuses other methods", async () => {
-		const body = (await raw(bare.port, "/api/judge/calibration")).json() as JudgeCalibrationResponse;
-		expect(body).toMatchObject({ judgeKey: null, warnings: [], current: null });
-		expect(body.history).toHaveLength(1);
-		const post = await raw(server.port, "/api/judge/calibration", { method: "POST", headers: { "content-type": "application/json", "x-nexo-token": server.token }, body: "{}" });
-		expect(post.status).toBe(405);
 	});
 });

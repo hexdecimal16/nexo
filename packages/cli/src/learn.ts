@@ -90,7 +90,7 @@ export interface Store {
 	close(): void;
 }
 
-/** The database, the full redactor (config patterns and stored keys) and the config, for the memory, playbook, optimize and eval commands. */
+/** The database, the full redactor (config patterns and stored keys) and the config, for the memory and playbook commands. */
 export function openStore(options: CliOptions): Store {
 	const env = options.env ?? process.env;
 	const paths = resolveNexoPaths(env);
