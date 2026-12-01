@@ -1,7 +1,7 @@
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { clampThinkingLevel, createModels, type Context, type Message } from "@earendil-works/pi-ai";
+import { type AssistantMessage, clampThinkingLevel, createModels, type Context, type Message } from "@earendil-works/pi-ai";
 import { resolveNexoPaths } from "@nexo/store";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
@@ -11,6 +11,8 @@ import {
 	AGY_P_EMPTY_REPLY,
 	AGY_P_IDLE_ENV,
 	AGY_P_PROVIDER,
+	AGY_P_REUSE_ENV,
+	AGY_P_REUSE_META,
 	agyPProvider,
 	agyTranscriptParts,
 	type AgyPRequest,
@@ -197,6 +199,7 @@ const toolContext = (): Context => ({
 const tempDirs: string[] = [];
 afterEach(() => {
 	delete process.env[AGY_P_IDLE_ENV];
+	delete process.env[AGY_P_REUSE_ENV];
 	for (const d of tempDirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
@@ -660,6 +663,123 @@ describe("agy-p provider", () => {
 	});
 });
 
+describe("agy-p session reuse", () => {
+	const on = { metadata: { [AGY_P_REUSE_META]: true } };
+	const reply = (text: string, calls = "[]") => chunk(`{"text":"${text}","tool_calls":${calls}}`);
+	const READ = '[{"name":"read","arguments":{"path":"a.ts"}}]';
+	const withResult = (base: Context, msg: AssistantMessage, text: string): Context => {
+		const call = msg.content.find((b) => b.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("no tool call");
+		return {
+			...base,
+			messages: [...base.messages, msg, { role: "toolResult", toolCallId: call.id, toolName: "read", content: [{ type: "text", text }], isError: false, timestamp: 2 }],
+		};
+	};
+	const setup = (...scripts: Script[]) => {
+		const fake = fakeAcp({}, ...scripts);
+		const models = modelsWith(fake.run);
+		return { fake, models, model: models.getModel(AGY_P_PROVIDER, "gemini-4-neon")! };
+	};
+
+	it("keeps a tools turn's session and sends the next call only the entries it has not seen, without <notes>", async () => {
+		const { fake, models, model } = setup({ updates: [chunk("I should read it.", "agent_thought_chunk"), reply("Reading.", READ)] }, { updates: [reply("It is empty.")] });
+		const context = toolContext();
+		const first = await models.completeSimple(model, context, on);
+		expect(fake.closes).toEqual([]);
+
+		const second = await models.completeSimple(model, withResult(context, first, "(empty file)"), on);
+		expect(second.content).toEqual([{ type: "text", text: "It is empty." }]);
+		expect(fake.sessions).toHaveLength(1);
+		expect(fake.configSets.filter((c) => c.configId === "model")).toHaveLength(1);
+		expect(fake.prompts[1]).toContain("(empty file)");
+		expect(fake.prompts[1]).not.toContain("open a.ts");
+		expect(fake.prompts[1]).not.toContain("<notes>");
+		expect(fake.prompts[1]!.trimEnd().endsWith("continuing from the last entry above.")).toBe(true);
+		expect(fake.closes).toEqual([]);
+	});
+
+	it("ends the turn once one complete reply object has streamed and ignores what agy sends after it", async () => {
+		const { fake, models, model } = setup({
+			updates: [
+				chunk('{"text":"Reading.","tool_calls":[{"name":"read","argu'),
+				chunk('ments":{"path":"a.ts"}}]}\n\n{"text":"Reading again.","tool_calls":[]}'),
+				{ sessionUpdate: "tool_call", toolCallId: "t1", title: "empty" },
+			],
+			stopReason: "cancelled",
+			usage: { inputTokens: 900, outputTokens: 40, cachedReadTokens: 600 },
+		});
+		const msg = await models.completeSimple(model, toolContext(), on);
+
+		expect(fake.cancels).toEqual(["s1"]);
+		expect(msg.stopReason).toBe("toolUse");
+		expect(msg.content.filter((b) => b.type === "text")).toEqual([{ type: "text", text: "Reading." }]);
+		expect(msg.content.filter((b) => b.type === "toolCall")).toMatchObject([{ name: "read", arguments: { path: "a.ts" } }]);
+		expect(msg.usage).toMatchObject({ input: 300, cacheRead: 600, output: 40 });
+		expect(fake.closes).toEqual([]);
+	});
+
+	it("moves to a fresh session with the whole transcript when the kept one fails before anything streamed", async () => {
+		const { fake, models, model } = setup(
+			{ updates: [reply("Reading.", READ)] },
+			{ error: "Can't add this prompt to session s1: the running prompt is being cancelled" },
+			{ updates: [reply("Done.")] },
+		);
+		const context = toolContext();
+		const first = await models.completeSimple(model, context, on);
+		const second = await models.completeSimple(model, withResult(context, first, "(empty file)"), on);
+
+		expect(second.content).toEqual([{ type: "text", text: "Done." }]);
+		expect(fake.sessions).toHaveLength(2);
+		expect(fake.closes).toEqual(["s1"]);
+		expect(fake.prompts[2]).toContain("open a.ts");
+		expect(fake.prompts[2]).toContain("(empty file)");
+	});
+
+	it("sends new entries too long for one agy message to a fresh session rather than the kept one", async () => {
+		const { fake, models, model } = setup({ updates: [reply("Reading.", READ)] }, { updates: [reply("Big.")] });
+		const context = toolContext();
+		const first = await models.completeSimple(model, context, on);
+		await models.completeSimple(model, withResult(context, first, "x".repeat(120_000)), on);
+
+		expect(fake.sessions).toHaveLength(2);
+		expect(fake.closes).toEqual(["s1"]);
+		expect(fake.sessions[1]!.systemPrompt).toContain("# Conversation so far");
+	});
+
+	it("does not keep a session after a correction, near agy's context limit, on a turn without tools, or with reuse off", async () => {
+		const corrected = setup({ updates: [chunk("Sure, reading it.")] }, { updates: [reply("Reading.", READ)] });
+		await corrected.models.completeSimple(corrected.model, toolContext(), on);
+		expect(corrected.fake.prompts[1]).toContain("not a single valid JSON object");
+		expect(corrected.fake.closes).toEqual(["s1"]);
+
+		const full = setup({ updates: [{ sessionUpdate: "usage_update", used: 600_000, size: 1_048_576 }, reply("Reading.", READ)] });
+		await full.models.completeSimple(full.model, toolContext(), on);
+		expect(full.fake.closes).toEqual(["s1"]);
+
+		const noTools = setup({ updates: [chunk("hi")] });
+		await noTools.models.completeSimple(noTools.model, plain(), on);
+		expect(noTools.fake.closes).toEqual(["s1"]);
+		expect(noTools.fake.cancels).toEqual([]);
+
+		// Reuse off: no early end, so the last object written wins as before.
+		const off = setup({ updates: [reply("Reading.", READ), reply("Again.", READ)] });
+		const msg = await off.models.completeSimple(off.model, toolContext());
+		expect(off.fake.cancels).toEqual([]);
+		expect(off.fake.closes).toEqual(["s1"]);
+		expect(msg.content.find((b) => b.type === "text")).toEqual({ type: "text", text: "Again." });
+	});
+
+	it("takes the reuse switch from the request metadata, and the environment variable overrides it", async () => {
+		const { fake, models, model } = setup({ updates: [reply("Reading.", READ)] });
+		process.env[AGY_P_REUSE_ENV] = "1";
+		await models.completeSimple(model, toolContext());
+		expect(fake.closes).toEqual([]);
+		process.env[AGY_P_REUSE_ENV] = "0";
+		await models.completeSimple(model, toolContext(), on);
+		expect(fake.closes).toEqual(["s2"]);
+	});
+});
+
 describe("agyTranscriptParts", () => {
 	const assistant = (thinking: string, extra: Partial<{ redacted: boolean }> = {}): Message =>
 		({
@@ -688,6 +808,25 @@ describe("agyTranscriptParts", () => {
 		expect(text).not.toContain("start x");
 		expect(text).not.toContain("secret");
 		expect(text.trimEnd().endsWith("continuing from the last entry above.")).toBe(true);
+	});
+
+	it("drops sentences restating the reply format from <notes> and keeps task findings, including ones about JSON", () => {
+		const thinking = [
+			"Strict response format requires outputting solely a raw JSON object without any surrounding prose or code blocks.",
+			"The API returns a JSON object with a status field. Output parsing rules require strict JSON structure enclosing both text and tool requests. Scratch directory constraints dictate using absolute paths.",
+			"`parseAgyReply` requires a strict JSON reply object. The loader requires a JSON file at settings.json.",
+		].join("\n\n");
+		const text = textOf([user("go"), assistant(thinking), result("out")]);
+		expect(text).toContain(
+			"<notes>\nThe API returns a JSON object with a status field. Scratch directory constraints dictate using absolute paths.\n\n`parseAgyReply` requires a strict JSON reply object. The loader requires a JSON file at settings.json.\n</notes>",
+		);
+		expect(text).not.toContain("Strict response format");
+		expect(text).not.toContain("Output parsing rules");
+	});
+
+	it("leaves out <notes> when the reasoning only restated the reply format", () => {
+		const text = textOf([user("go"), assistant("Formatting requirements mandate a strict JSON structure containing specific keys. Verifying schema alignment to ensure output compliance."), result("out")]);
+		expect(text).not.toContain("<notes>");
 	});
 
 	it("limits notes to the latest 20 assistant turns and calls out a new user message at the end", () => {

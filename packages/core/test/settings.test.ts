@@ -285,6 +285,7 @@ describe("config settings", () => {
 			"session.compactAt",
 			"session.compactAtBudgetShare",
 			"session.reuseKiroSession",
+			"session.reuseAgySession",
 			"loop.maxToolCalls",
 			"loop.repeatLimit",
 			"spawn.maxParallelSubagents",

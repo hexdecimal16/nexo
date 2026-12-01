@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -25,7 +26,7 @@ import {
 	type Usage,
 } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
-import { NEXT_TURN_NOTE, type PromptPart, renderEntryParts, renderTranscriptParts } from "./claude-p.ts";
+import { NEXT_TURN_NOTE, type PromptPart, pushText, renderEntries, renderEntryParts, renderTranscriptParts } from "./claude-p.ts";
 import { parseReply } from "./kiro-p.ts";
 import { ReplyTextExtractor } from "./reply-text.ts";
 
@@ -36,6 +37,10 @@ const AGY_P_API = "agy-p";
 export const AGY_P_COMMAND_ENV = "NEXO_AGY_P_COMMAND";
 /** Environment variable overriding how long a turn may stay silent before it is cancelled (milliseconds). */
 export const AGY_P_IDLE_ENV = "NEXO_AGY_P_IDLE_MS";
+/** Environment variable that, set to `1` or `0`, turns session reuse (see `AgySessionCache`) on or off whatever the config says. */
+export const AGY_P_REUSE_ENV = "NEXO_AGY_P_REUSE_SESSION";
+/** Request `metadata` key carrying the config's `session.reuseAgySession` for this call (a boolean). */
+export const AGY_P_REUSE_META = "nexoAgyReuseSession";
 
 const IDLE_MS_DEFAULT = 120_000;
 /** How long a cancelled turn gets to settle before the whole process is considered stuck and killed. */
@@ -76,6 +81,8 @@ export interface AgyPProviderOptions {
 	 * over while its MCP servers do not; `null` runs against the real directory as-is.
 	 */
 	geminiDir?: string | null;
+	/** Session reuse for calls that do not say (no `metadata` switch, no `$NEXO_AGY_P_REUSE_SESSION`); off by default. */
+	reuseSessions?: boolean;
 }
 
 const isWindows = process.platform === "win32";
@@ -234,20 +241,55 @@ const NOTES_TURNS = 20;
 const NOTES_CHARS = 1_500;
 const NEW_MESSAGE_NOTE = "The last <user> entry is the user's newest message: follow it, even where it changes or stops the earlier work.";
 
+/** Names the reply format: JSON, a schema, the prose or fences around it. */
+const FORMAT_NOUN =
+	/\bJSON\b|\bschemas?\b|\bprose\b|\bcode (?:fence|block)s?\b|\bmarkdown\b|\bpayload\b|\bobject (?:layout|structure)\b|\b(?:formatting|structural) (?:constraints?|requirements?|restrictions?|rules?|standards?)\b/i;
+/** Refers to the model's own output, in words other than the format nouns (so "formatting requirements" of a document the task edits do not count). */
+const OWN_OUTPUT = /\b(?:outputs?|outputting|responses?|repl(?:y|ies)|wrap\w*|conversational|tool calls?|tool (?:execution|invocation)\w*|(?:specific|structural) keys)\b/i;
+/** States it as a demand. */
+const DEMAND = /\b(?:requir\w*|mandat\w*|dictat\w*|demand\w*|enforc\w*|strict\w*|exact\w*|compl(?:y|ies|iance)|adher\w*|encapsulat\w*|conform\w*|violat\w*|supersed\w*|exclusively|solely)\b/i;
+/** Code a sentence names (backticks, file names, camelCase identifiers) marks task knowledge about a format, which is kept. */
+const NAMES_CODE = /`|\b\w+\.(?:ts|tsx|js|mjs|cjs|py|go|rs|java|json|ya?ml|md)\b|\b[a-z]+[A-Z]\w*/;
+
+function isFormatTalk(sentence: string): boolean {
+	return FORMAT_NOUN.test(sentence) && OWN_OUTPUT.test(sentence) && DEMAND.test(sentence) && !NAMES_CODE.test(sentence);
+}
+
+/**
+ * Drops the sentences in which the model restates the JSON reply format to itself ("Output constraints dictate strict
+ * adherence to a specific JSON schema without surrounding text"). Gemini opens about half its thinking with one; kept
+ * in <notes>, they take up the carried-over characters and the next turn reads them back and restates the format again.
+ * Paragraphs with no such sentence are kept as written.
+ */
+export function stripFormatTalk(reasoning: string): string {
+	return reasoning
+		.split(/\n\s*\n/)
+		.map((para) => {
+			const sentences = para.split(/(?<=[.!?])\s+/);
+			const kept = sentences.filter((s) => !isFormatTalk(s));
+			return kept.length === sentences.length ? para : kept.join(" ");
+		})
+		.filter((para) => para.trim().length > 0)
+		.join("\n\n")
+		.trim();
+}
+
 function withNotes(message: Message): Message {
 	if (message.role !== "assistant") return message;
-	const reasoning = message.content
-		.map((b) => (b.type === "thinking" && !b.redacted ? b.thinking.trim() : ""))
-		.filter((t) => t.length > 0)
-		.join("\n");
+	const reasoning = stripFormatTalk(
+		message.content
+			.map((b) => (b.type === "thinking" && !b.redacted ? b.thinking.trim() : ""))
+			.filter((t) => t.length > 0)
+			.join("\n"),
+	);
 	if (!reasoning) return message;
 	const kept = reasoning.length > NOTES_CHARS ? `…${reasoning.slice(-NOTES_CHARS)}` : reasoning;
 	return { ...message, content: [{ type: "text", text: `<notes>\n${kept}\n</notes>` }, ...message.content] };
 }
 
 /**
- * The conversation as `agy acp` sees it. Each turn is a fresh session, so the model's reasoning from earlier turns
- * would otherwise be lost: Gemini thinks in thinking blocks and leaves `text` empty on tool turns, then re-derives (and
+ * The conversation as a fresh `agy acp` session sees it. The session has none of the model's reasoning from earlier
+ * turns, which would otherwise be lost: Gemini thinks in thinking blocks and leaves `text` empty on tool turns, then re-derives (and
  * re-runs) what it already found. The latest turns' reasoning goes back in as <notes>, and a new user message that
  * ends the transcript is called out so it is not mistaken for context.
  */
@@ -447,6 +489,8 @@ function rpcErrorMessage(error: { code?: number; message?: string; data?: unknow
 
 interface AcpUpdate {
 	sessionUpdate?: string;
+	/** `usage_update`: the context, in tokens, the session holds. */
+	used?: unknown;
 	toolCallId?: string;
 	name?: string;
 	title?: string;
@@ -663,6 +707,8 @@ interface RunOutcome {
 	/** The server went away mid-turn (as opposed to the turn failing). */
 	lost?: boolean;
 	aborted?: boolean;
+	/** The turn was ended once its reply was whole, but agy did not confirm the cancel cleanly: the session is not kept. */
+	unsettled?: boolean;
 }
 
 /** Why a turn failed when agy answered nothing at all. */
@@ -680,6 +726,125 @@ const RETRY_NOTE = "Your previous reply was not a single valid JSON object in th
 
 function nativeRetryNote(call: string): string {
 	return `The tool "${call}" is not available: you have no native, built-in or MCP tools. Reply again with only the JSON object, listing actions in its \`tool_calls\` array.`;
+}
+
+/** Closes a session without waiting: `session/close` never keeps the host alive. */
+function closeSession(session: Session | undefined): void {
+	if (!session || session.conn.closed) return;
+	void session.conn.request("session/close", { sessionId: session.id }, false).catch(() => {});
+}
+
+/** No text, no calls and no usage: agy declined the prompt without saying why, as it does past its context limit. */
+function declined(outcome: RunOutcome): boolean {
+	return !outcome.error && !outcome.text.trim() && outcome.recoveredCalls.length === 0 && outcome.usage.totalTokens === 0;
+}
+
+function textChars(parts: readonly PromptPart[]): number {
+	return parts.reduce((n, p) => n + (p.type === "text" ? p.text.length : 0), 0);
+}
+
+/**
+ * Finds the top-level `{...}` groups of a reply while it streams, braces inside JSON strings ignored (as `parseReply`
+ * reads them), so a turn can end as soon as its reply object is whole.
+ */
+class ObjectSpans {
+	private depth = 0;
+	private start = 0;
+	private offset = 0;
+	private inString = false;
+	private escaped = false;
+
+	/** Feeds the next piece of text and returns the groups it closed, as [start, end) offsets into the whole text. */
+	push(chunk: string): [start: number, end: number][] {
+		const spans: [number, number][] = [];
+		for (let i = 0; i < chunk.length; i++) {
+			const ch = chunk[i];
+			if (this.inString) {
+				if (this.escaped) this.escaped = false;
+				else if (ch === "\\") this.escaped = true;
+				else if (ch === '"') this.inString = false;
+			} else if (ch === '"' && this.depth > 0) this.inString = true;
+			else if (ch === "{") {
+				if (this.depth === 0) this.start = this.offset + i;
+				this.depth++;
+			} else if (ch === "}" && this.depth > 0) {
+				this.depth--;
+				if (this.depth === 0) spans.push([this.start, this.offset + i + 1]);
+			}
+		}
+		this.offset += chunk.length;
+		return spans;
+	}
+}
+
+/** End of the first of `spans` in `text` that is a usable reply, or -1. */
+function replyEndIn(text: string, spans: readonly [number, number][], tools: readonly Tool[]): number {
+	for (const [start, end] of spans) if (parseReply(text.slice(start, end), tools)) return end;
+	return -1;
+}
+
+/** Sessions kept open at once; the oldest is closed first. agy holds each one's whole context (one of 547k tokens took about 150 MB). */
+const REUSE_MAX = 8;
+/**
+ * Context, as agy reports it in `usage_update`, from which a session is no longer kept. A kept session also holds the
+ * model's earlier thought tokens, which nexo never sees, so it grows past the transcript nexo compacts. agy reports a
+ * window of 1,048,576 tokens, and one kept session still answered correctly at 547k.
+ */
+const REUSE_MAX_CONTEXT = 500_000;
+
+interface Reusable {
+	session: Session;
+	/** Model, effort and system prompt the session runs with. */
+	key: string;
+	/** How many conversation entries the session has seen, its own last reply included. */
+	count: number;
+	/** Digest of those entries as rendered, so a conversation that was compacted or trimmed since does not match. */
+	digest: string;
+}
+
+function digestOf(messages: readonly Message[]): string {
+	return createHash("sha256").update(renderEntries(messages)).digest("hex");
+}
+
+/** Entries a kept session has not seen yet, closed with the request for the next turn. */
+function agyNewEntryParts(turns: readonly Message[]): PromptPart[] {
+	const parts = renderEntryParts(turns);
+	const note = turns.at(-1)?.role === "user" ? `${NEXT_TURN_NOTE} ${NEW_MESSAGE_NOTE}` : NEXT_TURN_NOTE;
+	pushText(parts, `\n\n${note}`);
+	return parts;
+}
+
+/**
+ * Sessions left open after a tools turn, so the conversation's next model call sends only its new entries instead of
+ * the whole transcript. In testing a kept session read 75-90% of its input from agy's cache (a fresh one read none),
+ * kept the model's own reasoning in place of <notes>, and grew to 547k tokens where a fresh session fails past ~210k.
+ * A session is matched by what it has seen, not by a run id: the call's conversation must start with exactly the
+ * entries the session holds. Each session is handed to one call at a time.
+ */
+class AgySessionCache {
+	private items: Reusable[] = [];
+
+	/** Removes and returns the session that already holds a strict prefix of `turns`, the longest such prefix first. */
+	take(key: string, turns: readonly Message[]): Reusable | undefined {
+		const digests = new Map<number, string>();
+		let best: Reusable | undefined;
+		for (const item of this.items) {
+			if (item.key !== key || item.session.conn.closed || item.count >= turns.length || (best && item.count <= best.count)) continue;
+			let digest = digests.get(item.count);
+			if (digest === undefined) {
+				digest = digestOf(turns.slice(0, item.count));
+				digests.set(item.count, digest);
+			}
+			if (digest === item.digest) best = item;
+		}
+		this.items = this.items.filter((item) => item !== best && !item.session.conn.closed);
+		return best;
+	}
+
+	put(item: Reusable): void {
+		this.items.push(item);
+		if (this.items.length > REUSE_MAX) closeSession(this.items.shift()?.session);
+	}
 }
 
 function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | "aborted"> {
@@ -700,6 +865,7 @@ function streamAgyP(
 	model: Model<string>,
 	context: TranscriptContext,
 	options?: SimpleStreamOptions,
+	sessions?: AgySessionCache,
 ): AssistantMessageEventStream {
 	const stream = createAssistantMessageEventStream();
 	const partial: AssistantMessage = {
@@ -734,16 +900,16 @@ function streamAgyP(
 		const useTools = tools.length > 0 && options?.toolChoice !== "none";
 		const knownTools = useTools ? new Set(tools.map((t) => t.name)) : new Set<string>();
 		const { history, prompt } = splitAgyPrompt(agyTranscriptParts(context.messages));
-		const systemPrompt = [getCurrentSystemPrompt(context.messages), useTools ? agyToolsSection(tools) : "", history ? historySection(history) : ""]
-			.filter((s) => s.length > 0)
-			.join("\n\n");
+		const baseSystemPrompt = [getCurrentSystemPrompt(context.messages), useTools ? agyToolsSection(tools) : ""].filter((s) => s.length > 0).join("\n\n");
+		const systemPrompt = [baseSystemPrompt, history ? historySection(history) : ""].filter((s) => s.length > 0).join("\n\n");
 		const idleMs = parseIdleMs(process.env[AGY_P_IDLE_ENV]);
-
-		const closeSession = (session: Session | undefined): void => {
-			if (!session || session.conn.closed) return;
-			// Non-blocking cleanup: never keep the host alive waiting for `session/close`.
-			void session.conn.request("session/close", { sessionId: session.id }, false).catch(() => {});
-		};
+		// Sessions are kept for tools turns only: those are the agent loops whose next call continues the conversation.
+		const keep = useTools ? sessions : undefined;
+		const turns = context.messages.filter((m) => m.role !== "system");
+		/** What a kept session must match besides the entries it has seen: model, effort and system prompt (without moved history). */
+		const key = keep ? `${model.id}|${options?.reasoning ?? ""}|${createHash("sha256").update(baseSystemPrompt).digest("hex")}` : "";
+		/** The context agy reported in the latest `usage_update` for this call's session. */
+		let contextUsed: number | undefined;
 
 		/** Opens one session on the shared server, retrying once if a reused server died during setup. */
 		const openSessionOnce = async (): Promise<{ session?: Session; lost?: boolean; aborted?: boolean }> => {
@@ -822,6 +988,12 @@ function streamAgyP(
 			let cancelledForTool = false;
 			const seenCallIds = new Set<string>();
 			let stalled = false;
+			// On a session that may be kept, the turn ends once one complete reply object has streamed. On a kept session agy
+			// otherwise reads an empty function call after the reply, records "Malformed function call ... Please retry" in
+			// the session and runs the model again, writing the same reply up to three times.
+			const spans = keep ? new ObjectSpans() : undefined;
+			/** Where the reply that ended the turn closes in `outcome.text`; -1 until then. */
+			let replyEnd = -1;
 			let open: { kind: "text" | "thinking"; index: number } | undefined;
 			let idle: NodeJS.Timeout | undefined;
 			let killTimer: NodeJS.Timeout | undefined;
@@ -843,6 +1015,12 @@ function streamAgyP(
 			};
 			conn.listen(id, (u) => {
 				arm();
+				if (u.sessionUpdate === "usage_update") {
+					if (typeof u.used === "number" && Number.isFinite(u.used)) contextUsed = u.used;
+					return;
+				}
+				// The reply is whole and the turn is being cancelled: anything agy streams after it is not part of the reply.
+				if (replyEnd >= 0) return;
 				if (u.sessionUpdate === "tool_call") {
 					if (typeof u.toolCallId === "string") {
 						if (seenCallIds.has(u.toolCallId)) return;
@@ -863,8 +1041,19 @@ function streamAgyP(
 				const kind = u.sessionUpdate === "agent_message_chunk" ? "text" : u.sessionUpdate === "agent_thought_chunk" ? "thinking" : undefined;
 				const chunk = u.content?.type === "text" ? u.content.text : undefined;
 				if (!kind || !chunk) return;
-				if (kind === "text") outcome.text += chunk;
-				const delta = kind === "text" && replyText ? (streamText ? replyText.push(chunk) : "") : chunk;
+				let piece = chunk;
+				if (kind === "text") {
+					const at = outcome.text.length;
+					outcome.text += chunk;
+					const end = spans ? replyEndIn(outcome.text, spans.push(chunk), tools) : -1;
+					if (end >= 0) {
+						replyEnd = end;
+						outcome.text = outcome.text.slice(0, end);
+						piece = chunk.slice(0, end - at);
+						cancel();
+					}
+				}
+				const delta = kind === "text" && replyText ? (streamText ? replyText.push(piece) : "") : piece;
 				if (!delta) return;
 				if (open?.kind !== kind) {
 					close();
@@ -898,7 +1087,11 @@ function streamAgyP(
 				]);
 				close();
 				if (settled === "aborted") outcome.aborted = true;
-				else if (stalled) outcome.error = `no output for ${Math.round(idleMs / 1000)}s`;
+				else if (replyEnd >= 0) {
+					// The cancel was ours, sent once the reply was whole: the reply is the answer.
+					if (stalled || "e" in settled) outcome.unsettled = true;
+					else outcome.usage = toUsage(settled.r?.usage);
+				} else if (stalled) outcome.error = `no output for ${Math.round(idleMs / 1000)}s`;
 				else if (nativeCall) {
 					outcome.nativeCall = nativeCall;
 					outcome.error = `stopped: native tool call "${nativeCall}" (the nexo agent offers no tools)`;
@@ -922,14 +1115,42 @@ function streamAgyP(
 			return outcome;
 		};
 
+		/** The session the call ends on; closed afterwards unless it is kept for reuse. */
 		let session: Session | undefined;
+		let kept = false;
+		let corrected = false;
 		try {
 			stream.push({ type: "start", partial: snapshot() });
 
-			const opened = await startSession();
-			if (opened === "aborted" || signal?.aborted) return fail("aborted", "Request was aborted");
-			session = opened;
-			let outcome = await runOnce(session, prompt);
+			// A kept session holding the start of this conversation gets only the entries it has not seen. New entries longer
+			// than `PROMPT_CHARS` go to a fresh session instead, which can move the transcript's start into its system prompt.
+			let reused = keep?.take(key, turns);
+			let input: string | readonly PromptPart[] = prompt;
+			if (reused) {
+				const parts = agyNewEntryParts(turns.slice(reused.count));
+				if (textChars(parts) > PROMPT_CHARS) {
+					closeSession(reused.session);
+					reused = undefined;
+				} else input = parts;
+			}
+			if (reused) session = reused.session;
+			else {
+				const opened = await startSession();
+				if (opened === "aborted" || signal?.aborted) return fail("aborted", "Request was aborted");
+				session = opened;
+			}
+			let outcome = await runOnce(session, input);
+			// A kept session that fails or answers nothing before anything streamed (agy still settling its last turn, or past
+			// what it accepts) is closed for a fresh one holding the whole transcript.
+			if (reused && !outcome.aborted && !signal?.aborted && partial.content.length === 0 && !outcome.nativeCall && (outcome.error || declined(outcome))) {
+				closeSession(session);
+				session = undefined;
+				contextUsed = undefined;
+				const opened = await startSession();
+				if (opened === "aborted" || signal?.aborted) return fail("aborted", "Request was aborted");
+				session = opened;
+				outcome = await runOnce(session, prompt);
+			}
 			// The shared server died under this turn before anything streamed: start a fresh one and run it again, once.
 			if (outcome.lost && !signal?.aborted && partial.content.length === 0) {
 				const reopened = await startSession(false);
@@ -942,6 +1163,7 @@ function streamAgyP(
 			// A native tool call: correct it once in the same session (it keeps the transcript and its cache) rather
 			// than failing back to the engine, which would resend the whole transcript to a fresh session.
 			if (useTools && outcome.nativeCall) {
+				corrected = true;
 				outcome = await runOnce(session, nativeRetryNote(outcome.nativeCall), !partial.content.some((b) => b.type === "text"));
 				usage = addUsage(usage, outcome.usage);
 				if (outcome.aborted || signal?.aborted) return fail("aborted", "Request was aborted", usage);
@@ -960,6 +1182,7 @@ function streamAgyP(
 				if (!reply) {
 					// Same session, so the model still has the transcript: only the correction is sent. Text the first
 					// attempt already streamed is not streamed again.
+					corrected = true;
 					outcome = await runOnce(session, RETRY_NOTE, !partial.content.some((b) => b.type === "text"));
 					usage = addUsage(usage, outcome.usage);
 					if (outcome.aborted || signal?.aborted) return fail("aborted", "Request was aborted", usage);
@@ -989,13 +1212,20 @@ function streamAgyP(
 				emitText(outcome.text);
 			}
 			const message: AssistantMessage = { ...snapshot(), usage, stopReason };
+			// Kept for the conversation's next call unless it took a correction, was cut off, may not have settled, holds a
+			// cancelled native call, or is close to what agy accepts.
+			const held = contextUsed ?? outcome.usage.input + outcome.usage.cacheRead + outcome.usage.cacheWrite + outcome.usage.output;
+			if (keep && session && !corrected && stopReason !== "length" && !outcome.unsettled && outcome.recoveredCalls.length === 0 && held < REUSE_MAX_CONTEXT && !session.conn.closed) {
+				keep.put({ session, key, count: turns.length + 1, digest: digestOf([...turns, message]) });
+				kept = true;
+			}
 			stream.push({ type: "done", reason: stopReason, message });
 			stream.end(message);
 		} catch (error) {
 			if (signal?.aborted) return fail("aborted", "Request was aborted");
 			fail("error", `agy failed: ${error instanceof Error ? error.message : String(error)}`);
 		} finally {
-			closeSession(session);
+			if (!kept) closeSession(session);
 		}
 	});
 	return stream;
@@ -1005,12 +1235,15 @@ function streamAgyP(
  * Runs models through one long-lived Antigravity CLI ACP server (`agy acp`), authenticated by the CLI's own login.
  * The server starts on the first call and is shared by every call after it, avoiding per-call language-server start-up.
  * It runs a minimal custom agent with `tools: []` in a throwaway workspace, against a mirror of the Antigravity data
- * directory with no MCP servers (`mirrorGeminiDir`); each turn opens a fresh session carrying
- * nexo's system prompt via `_meta.antigravity.systemPrompt.append`, sets the base model and `thought_level` from
- * reasoning effort, and closes the session afterwards. The transcript carries the latest turns' reasoning as <notes>
- * (`agyTranscriptParts`). Any native tool call cancels the turn and is corrected once in the same session. Nexo tools are described
- * in the prompt and parsed as `{ text, tool_calls }` (one correction retry when it does not parse); `text` streams as
- * it is written. Token counts are reported from ACP usage while cost stays $0.
+ * directory with no MCP servers (`mirrorGeminiDir`). A session carries nexo's system prompt via
+ * `_meta.antigravity.systemPrompt.append` and takes the base model and `thought_level` from reasoning effort. A call
+ * normally opens a fresh session with the whole transcript, the latest turns' reasoning carried as <notes>
+ * (`agyTranscriptParts`), and closes it afterwards. With session reuse on (`session.reuseAgySession`,
+ * `$NEXO_AGY_P_REUSE_SESSION`), a tools turn's session stays open, the turn ends as soon as its reply object is whole,
+ * and the conversation's next call sends that session only the new entries (`AgySessionCache`). Any native tool call
+ * cancels the turn and is corrected once in the same session. Nexo tools are described in the prompt and parsed as
+ * `{ text, tool_calls }` (one correction retry when it does not parse); `text` streams as it is written. Token counts
+ * are reported from ACP usage while cost stays $0.
  */
 export function agyPProvider(options: AgyPProviderOptions = {}): Provider {
 	const run = options.run ?? spawnRunner(options.command ?? process.env[AGY_P_COMMAND_ENV] ?? "agy");
@@ -1031,9 +1264,17 @@ export function agyPProvider(options: AgyPProviderOptions = {}): Provider {
 		});
 		return opened;
 	};
+	const sessions = new AgySessionCache();
+	/** The environment variable wins, then the call's own switch (the engine passes the config's), then the provider option. */
+	const reuse = (opts?: SimpleStreamOptions): AgySessionCache | undefined => {
+		const env = process.env[AGY_P_REUSE_ENV];
+		const meta = opts?.metadata?.[AGY_P_REUSE_META];
+		const on = env === "1" || env === "0" ? env === "1" : typeof meta === "boolean" ? meta : (options.reuseSessions ?? false);
+		return on ? sessions : undefined;
+	};
 	const api = {
-		stream: (model: Model<string>, context: TranscriptContext, opts?: SimpleStreamOptions) => streamAgyP(getConn, model, context, opts),
-		streamSimple: (model: Model<string>, context: TranscriptContext, opts?: SimpleStreamOptions) => streamAgyP(getConn, model, context, opts),
+		stream: (model: Model<string>, context: TranscriptContext, opts?: SimpleStreamOptions) => streamAgyP(getConn, model, context, opts, reuse(opts)),
+		streamSimple: (model: Model<string>, context: TranscriptContext, opts?: SimpleStreamOptions) => streamAgyP(getConn, model, context, opts, reuse(opts)),
 	};
 	return createProvider({
 		id: AGY_P_PROVIDER,

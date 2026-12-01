@@ -154,6 +154,12 @@ const SETTING_LIST: readonly Omit<SettingDefinition, "group">[] = [
 		type: { kind: "boolean" },
 	},
 	{
+		key: "session.reuseAgySession",
+		label: "Reuse agy session",
+		description: "agy-p models: keep one Antigravity session per conversation and send only new messages, instead of the whole transcript on every model call (on/off; less input to reprocess on long sessions)",
+		type: { kind: "boolean" },
+	},
+	{
 		key: "loop.maxToolCalls",
 		label: "Max tool calls",
 		description: "Most tool calls one run may make before it is stopped and told to report (0 = no cap)",
