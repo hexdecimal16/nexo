@@ -1,6 +1,6 @@
 {
   "name": "@nexo/tui",
-  "version": "0.4.28",
+  "version": "0.4.29",
   "private": true,
   "type": "module",
   "exports": {
@@ -9,13 +9,13 @@
   "dependencies": {
     "@earendil-works/pi-ai": "1.8.0",
     "@earendil-works/pi-tui": "1.8.0",
-    "@nexo/core": "0.4.28",
-    "@nexo/router": "0.4.28",
-    "@nexo/store": "0.4.28",
-    "@nexo/telemetry": "0.4.28",
-    "@nexo/tools": "0.4.28"
+    "@nexo/core": "0.4.29",
+    "@nexo/router": "0.4.29",
+    "@nexo/store": "0.4.29",
+    "@nexo/telemetry": "0.4.29",
+    "@nexo/tools": "0.4.29"
   },
   "devDependencies": {
-    "@nexo/skills": "0.4.28"
+    "@nexo/skills": "0.4.29"
   }
 }
