@@ -21,6 +21,11 @@ export interface ScoreInput {
 	runDir: string;
 	workspace: string;
 	trajectory: SpanSummary[];
+	/**
+	 * The conversation before the instruction (a session's earlier turns), as plain text. Without it a judge reads a
+	 * follow-up such as "status update?" or "check now" as a task with no background.
+	 */
+	conversation?: string;
 	reference?: string;
 	rubric?: string;
 }

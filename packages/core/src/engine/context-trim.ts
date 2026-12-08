@@ -12,19 +12,30 @@ function textLength(content: unknown): number {
 }
 
 /**
- * Replaces the content of every tool result except the newest `keepRecent` with a short stub. Used mid-run when a
- * request nears the context window: it needs no model call, and the call and its arguments stay in the history.
+ * Replaces the content of the first `count` tool results with a short stub; later ones stay in full. The call and its
+ * arguments stay in the history.
  */
-export function clearOldToolResults(messages: AgentMessage[], keepRecent: number): { messages: AgentMessage[]; cleared: number } {
-	const resultIndexes = messages.flatMap((m, i) => (m.role === "toolResult" ? [i] : []));
-	const candidates = new Set(resultIndexes.slice(0, Math.max(0, resultIndexes.length - keepRecent)));
+export function clearFirstToolResults(messages: AgentMessage[], count: number): { messages: AgentMessage[]; cleared: number } {
+	let seen = 0;
 	let cleared = 0;
-	const out = messages.map((m, i): AgentMessage => {
-		if (!candidates.has(i) || textLength((m as { content?: unknown }).content) < MIN_CLEARABLE_CHARS) return m;
+	const out = messages.map((m): AgentMessage => {
+		if (m.role !== "toolResult" || seen++ >= count || textLength((m as { content?: unknown }).content) < MIN_CLEARABLE_CHARS) return m;
 		cleared++;
 		return { ...m, content: [{ type: "text", text: CLEARED_TOOL_OUTPUT }] } as AgentMessage;
 	});
 	return { messages: cleared > 0 ? out : messages, cleared };
+}
+
+export function countToolResults(messages: readonly AgentMessage[]): number {
+	return messages.reduce((n, m) => n + (m.role === "toolResult" ? 1 : 0), 0);
+}
+
+/**
+ * Replaces the content of every tool result except the newest `keepRecent` with a short stub. Used mid-run when a
+ * request nears the context window: it needs no model call.
+ */
+export function clearOldToolResults(messages: AgentMessage[], keepRecent: number): { messages: AgentMessage[]; cleared: number } {
+	return clearFirstToolResults(messages, Math.max(0, countToolResults(messages) - keepRecent));
 }
 
 /** Images the model keeps seeing; older ones are replaced by a note (Anthropic many-image limits start above 20). */

@@ -96,7 +96,7 @@ async function runSpawn(
 				// task's reservation; the first attempt's spend still counts.
 				const remainingUsd = input.budgetUsd - result.costUsd;
 				if (result.status === "failed" && result.error?.retryable && !signal?.aborted && remainingUsd > 1e-9) {
-					ctx.addChildCost(result.costUsd, result.costUnknown, result.approvalCostUsd);
+					ctx.addChildCost(result.costUsd, result.costUnknown, result.approvalCostUsd, result.credits);
 					priorCostUsd = result.costUsd;
 					env.deps.logger.warn("retrying subagent after retryable failure", { run_id: ctx.runId, task_id: task.id, error: result.error });
 					result = await runChild(remainingUsd);
@@ -110,7 +110,7 @@ async function runSpawn(
 				}
 				throw caught;
 			}
-			ctx.addChildCost(result.costUsd, result.costUnknown, result.approvalCostUsd);
+			ctx.addChildCost(result.costUsd, result.costUnknown, result.approvalCostUsd, result.credits);
 			try {
 				recorder.finish(subSpan, {
 					status: result.status === "succeeded" ? "ok" : "error",

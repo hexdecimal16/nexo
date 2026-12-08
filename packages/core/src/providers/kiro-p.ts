@@ -25,8 +25,9 @@ import {
 	type Usage,
 } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
-import { NEXT_TURN_NOTE, type PromptPart, pushText, renderEntries, renderEntryParts, renderTranscriptParts } from "./claude-p.ts";
+import { NEXT_TURN_NOTE, type PromptPart, pushText, renderEntriesForMatch, renderEntryParts, renderTranscriptParts } from "./claude-p.ts";
 import { ReplyTextExtractor } from "./reply-text.ts";
+import type { CreditUsage } from "../cost/credits.ts";
 
 /** Entries a kept session has not seen yet, closed with the request for the next turn. */
 function newEntries(turns: readonly Message[]): PromptPart[] {
@@ -309,14 +310,24 @@ function effortFlag(reasoning: SimpleStreamOptions["reasoning"]): string | undef
 	return EFFORTS.has(effort) ? effort : undefined;
 }
 
-/** Kiro reports credits, not tokens, so usage carries no counts and no cost. */
+/** Usage before Kiro reported anything: no counts and no cost. Credits and a context-size estimate are added as they arrive. */
 function emptyUsage(): Usage {
 	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 }
 
-/** `_meta.kiro` of a V3 `session_info_update`: context usage (`kind: "context_usage"`), summarization and turn lifecycle. */
+/** One billed amount of a Kiro turn; `unit` is "credit". */
+interface KiroBilledUsage {
+	unit?: string;
+	usage?: number;
+}
+
+/**
+ * `_meta.kiro` of a V3 `session_info_update`: context usage (`kind: "context_usage"`), summarization, turn lifecycle
+ * and, when a turn completes (`kind: "turn_completion"`), the credits it was billed.
+ */
 export interface KiroSessionInfo {
 	kind?: string;
+	promptTurnSummaries?: KiroBilledUsage[];
 	usagePercentage?: number;
 	summarizationThreshold?: number;
 	contextUsage?: { usagePercentage?: number; summarizationThreshold?: number };
@@ -337,6 +348,22 @@ const COMPACT_MARGIN = 10;
  * compaction (80% by default; `session/new` cannot turn it off). A compacted session no longer holds exactly the
  * entries `SessionCache` matched it by, so it is not kept.
  */
+/** The credits a `turn_completion` update bills for its turn; 0 for any other update. */
+export function kiroTurnCredits(info: KiroSessionInfo): number {
+	if (info.kind !== "turn_completion" || !Array.isArray(info.promptTurnSummaries)) return 0;
+	let credits = 0;
+	for (const item of info.promptTurnSummaries) {
+		if ((item.unit ?? "credit") === "credit" && typeof item.usage === "number" && Number.isFinite(item.usage) && item.usage > 0) credits += item.usage;
+	}
+	return credits;
+}
+
+/** The context fill (0 to 100) an update reports, when it reports one. */
+export function kiroContextPercent(info: KiroSessionInfo): number | undefined {
+	const usage = info.usagePercentage ?? info.contextUsage?.usagePercentage;
+	return typeof usage === "number" && Number.isFinite(usage) && usage >= 0 ? usage : undefined;
+}
+
 export function kiroMayCompact(info: KiroSessionInfo): boolean {
 	if (typeof info.kind === "string" && /compact|summar/i.test(info.kind)) return true;
 	const usage = info.usagePercentage ?? info.contextUsage?.usagePercentage;
@@ -357,6 +384,8 @@ class AcpConnection {
 	closed = false;
 	/** The server advertised `session/delete` (Kiro CLI 3.7.0+). */
 	canDelete = false;
+	/** The server advertised `session/fork`. */
+	canFork = false;
 	readonly dir: string;
 	private nextId = 0;
 	private readonly pending = new Map<number, Pending>();
@@ -384,9 +413,10 @@ class AcpConnection {
 		void proc.exit.then((exit) => conn.shutdown(new Error(exit.stderr.trim().split("\n").at(-1) || `kiro-cli exited with code ${exit.code ?? "null"}`)));
 		try {
 			const init = (await conn.request("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "nexo", version: "0" } })) as
-				| { agentCapabilities?: { sessionCapabilities?: { delete?: unknown } } }
+				| { agentCapabilities?: { sessionCapabilities?: { delete?: unknown; fork?: unknown } } }
 				| undefined;
 			conn.canDelete = Boolean(init?.agentCapabilities?.sessionCapabilities?.delete);
+			conn.canFork = Boolean(init?.agentCapabilities?.sessionCapabilities?.fork);
 		} catch (error) {
 			conn.shutdown(error instanceof Error ? error : new Error(String(error)));
 			throw error;
@@ -548,12 +578,17 @@ interface Reusable {
 	key: string;
 	/** How many conversation entries the session has seen, its own last reply included. */
 	count: number;
-	/** Digest of those entries as rendered, so a conversation that was compacted or trimmed since does not match. */
+	/** Digest of those entries without tool output: a compacted conversation does not match, one with cleared tool outputs does. */
 	digest: string;
+	/** Calls that failed on a fork of this session. After `MAX_STRIKES` the session is given up, in case it is the cause. */
+	strikes?: number;
 }
 
+/** Failed calls a kept session survives; the next call after that starts a fresh session with the whole transcript. */
+const MAX_STRIKES = 2;
+
 function digestOf(messages: readonly Message[]): string {
-	return createHash("sha256").update(renderEntries(messages)).digest("hex");
+	return createHash("sha256").update(renderEntriesForMatch(messages)).digest("hex");
 }
 
 /**
@@ -561,6 +596,10 @@ function digestOf(messages: readonly Message[]): string {
  * of the whole transcript (Kiro's time to first output grows with the prompt: about 10s at 30k characters, 55s at 1M).
  * A session is matched by what it has seen, not by a run id: the call's conversation must start with exactly the
  * entries the session holds. Each session is handed to one call at a time.
+ *
+ * Where the server can fork, a call runs on a fork of the kept session and the kept session itself is not prompted.
+ * A call that fails then leaves it as it was, so the retry also sends only the new entries (measured on Sonnet 5.5
+ * with 60k characters held: 0.07 credits on a fork, 0.09 continuing, 0.33 resending). A fork that answers replaces it.
  */
 class SessionCache {
 	private items: Reusable[] = [];
@@ -591,6 +630,13 @@ class SessionCache {
 	}
 }
 
+/**
+ * Kiro tells the model its working directory, which is the throwaway folder the server runs in. Without this note the
+ * model takes it for the user's workspace and writes final files into a folder that is deleted.
+ */
+export const KIRO_CWD_NOTE =
+	"The directory this model process reports as its current or workspace directory is an empty internal folder that is deleted when the process ends. It is not the user's workspace: never write files there, never read from it and never mention its path. Use only the directories named in the instructions above.";
+
 const RETRY_NOTE = "Your previous reply was not a single valid JSON object in the required format. Reply again with only that JSON object.";
 
 function streamKiroP(
@@ -612,7 +658,10 @@ function streamKiroP(
 		timestamp: Date.now(),
 	};
 	const snapshot = (): AssistantMessage => ({ ...partial, content: [...partial.content] });
+	/** Set once the call knows how to read Kiro's usage; a failed call reports what it was billed too. */
+	let applyUsageNow: (() => void) | undefined;
 	const fail = (reason: "error" | "aborted", message: string): void => {
+		applyUsageNow?.();
 		const error: AssistantMessage = { ...snapshot(), stopReason: reason, errorMessage: message };
 		stream.push({ type: "error", reason, error });
 		stream.end(error);
@@ -632,12 +681,29 @@ function streamKiroP(
 		const tools = getCurrentTools(context.messages);
 		const useTools = tools.length > 0 && options?.toolChoice !== "none";
 		const systemPrompt = [getCurrentSystemPrompt(context.messages), useTools ? kiroToolsSection(tools) : ""].filter((s) => s.length > 0).join("\n\n");
-		const agentPrompt = systemPrompt || "You are a helpful assistant.";
+		const agentPrompt = `${systemPrompt || "You are a helpful assistant."}\n\n${KIRO_CWD_NOTE}`;
 		const agentName = `nexo-${createHash("sha256").update(agentPrompt).digest("hex").slice(0, 12)}`;
 		const effort = effortFlag(options?.reasoning);
 		const idleMs = Number(process.env[KIRO_P_IDLE_ENV]) || IDLE_MS_DEFAULT;
 		/** Kiro reported a summarization, or context close to its threshold: the session this call ends on is not kept. */
 		let compacting = false;
+		/** Credits billed for this call's turns (a correction retry is a second turn), and the latest context fill reported. */
+		let credits = 0;
+		let contextPercent: number | undefined;
+		/**
+		 * Kiro bills in credits and reports no token counts. The credits go on the usage as `credits`; the input tokens are
+		 * estimated from the context fill, so the call counts as used (and unpriced) instead of as free.
+		 */
+		const applyUsage = (): void => {
+			const usage = partial.usage as CreditUsage;
+			if (credits > 0) usage.credits = credits;
+			if (contextPercent !== undefined && model.contextWindow > 0) {
+				usage.input = Math.round((contextPercent / 100) * model.contextWindow);
+				usage.totalTokens = usage.input;
+			}
+		};
+
+		applyUsageNow = applyUsage;
 
 		/** A fresh session on the shared server, running the agent that carries this turn's system prompt. */
 		const startSession = async (): Promise<Session> => {
@@ -660,6 +726,31 @@ function streamKiroP(
 			}
 			// Still not applied: refuse to run rather than let the model see Kiro's default tools.
 			throw new Error(`stopped: agent "${agentName}" not applied (mode ${mode ?? "none"})`);
+		};
+
+		/**
+		 * A fork of a kept session for this call to run on, or undefined where the server cannot fork or the fork did not
+		 * come out right. A fork keeps the agent but not the model or the effort (Kiro 3.x resets them to `auto`), so both
+		 * are set again and checked.
+		 */
+		const forkOf = async (kept: Reusable): Promise<Session | undefined> => {
+			const { conn } = kept.session;
+			if (!conn.canFork || conn.closed) return undefined;
+			type Options = { configOptions?: { id?: string; currentValue?: unknown }[] } | undefined;
+			let id: string | undefined;
+			try {
+				const res = (await conn.request("session/fork", { sessionId: kept.session.id, cwd: conn.dir, mcpServers: [] })) as { sessionId?: string } | undefined;
+				id = res?.sessionId;
+				if (!id) return undefined;
+				let options = (await conn.request("session/set_config_option", { sessionId: id, configId: "model", value: model.id })) as Options;
+				if (effort) options = (await conn.request("session/set_config_option", { sessionId: id, configId: "effortLevel", value: effort })) as Options;
+				const value = (name: string): unknown => options?.configOptions?.find((o) => o.id === name)?.currentValue;
+				if (value("mode") === agentName && value("model") === model.id && (!effort || value("effortLevel") === effort)) return { conn, id };
+			} catch {
+				// the kept session itself is used instead
+			}
+			if (id) conn.dropSession(id);
+			return undefined;
 		};
 
 		/**
@@ -697,7 +788,12 @@ function streamKiroP(
 			conn.listen(id, (u) => {
 				arm();
 				if (u.sessionUpdate === "session_info_update") {
-					if (u._meta?.kiro && kiroMayCompact(u._meta.kiro)) compacting = true;
+					const info = u._meta?.kiro;
+					if (info) {
+						if (kiroMayCompact(info)) compacting = true;
+						credits += kiroTurnCredits(info);
+						contextPercent = kiroContextPercent(info) ?? contextPercent;
+					}
 					return;
 				}
 				if (u.sessionUpdate === "tool_call") {
@@ -766,24 +862,41 @@ function streamKiroP(
 		/** The session the call ends on; deleted afterwards unless it is kept for reuse. */
 		let session: Session | undefined;
 		let kept = false;
+		/** The kept session this call continues, and whether it is still as it was taken (the call ran on forks of it). */
+		let reused: Reusable | undefined;
+		let parentIntact = false;
+		let answered = false;
 		try {
 			stream.push({ type: "start", partial: snapshot() });
 
 			const turns = context.messages.filter((m) => m.role !== "system");
 			const key = `${agentName}|${model.id}|${effort ?? ""}`;
 			const prompt = renderTranscriptParts(context.messages);
-			const reused = sessions?.take(key, turns);
-			session = reused?.session ?? (await startSession());
+			reused = sessions?.take(key, turns);
+			const entries = reused ? newEntries(turns.slice(reused.count)) : prompt;
+			const fork = reused ? await forkOf(reused) : undefined;
+			parentIntact = fork !== undefined;
+			session = fork ?? reused?.session ?? (await startSession());
 			if (signal?.aborted) return fail("aborted", "Request was aborted");
-			let outcome = await runOnce(session, reused ? newEntries(turns.slice(reused.count)) : prompt);
-			// A kept session that fails before anything streamed is dropped for a fresh one holding the whole transcript.
+			let outcome = await runOnce(session, entries);
+			// A kept session's call that fails before anything streamed runs again: on a second fork while the kept session
+			// has no failed call behind it, otherwise on a fresh session holding the whole transcript.
 			if (reused && outcome.error && !outcome.aborted && !signal?.aborted && partial.content.length === 0) {
 				session.conn.dropSession(session.id);
-				session = await startSession();
-				outcome = await runOnce(session, prompt);
+				session = undefined;
+				const again = parentIntact && !outcome.lost && !reused.strikes ? await forkOf(reused) : undefined;
+				if (again) {
+					session = again;
+					outcome = await runOnce(session, entries);
+				} else {
+					parentIntact = false;
+					session = await startSession();
+					outcome = await runOnce(session, prompt);
+				}
 			}
 			// The shared server died under this turn before anything streamed: start a fresh one and run it again, once.
 			if (outcome.lost && !signal?.aborted && partial.content.length === 0) {
+				parentIntact = false;
 				session = await startSession();
 				outcome = await runOnce(session, prompt);
 			}
@@ -791,11 +904,9 @@ function streamKiroP(
 			if (outcome.error) return fail("error", `kiro-cli failed: ${outcome.error}`);
 
 			let stopReason: "stop" | "length" | "toolUse" = outcome.stopReason === "max_tokens" ? "length" : "stop";
-			let corrected = false;
 			if (useTools) {
 				let reply = parseReply(outcome.text, tools);
 				if (!reply) {
-					corrected = true;
 					// Same session, so the model still has the transcript: only the correction is sent. Text the first
 					// attempt already streamed is not streamed again.
 					outcome = await runOnce(session, RETRY_NOTE, !partial.content.some((b) => b.type === "text"));
@@ -826,11 +937,15 @@ function streamKiroP(
 			} else if (!partial.content.some((b) => b.type === "text") && outcome.text) {
 				pushText(outcome.text);
 			}
+			applyUsage();
 			const message: AssistantMessage = { ...snapshot(), stopReason };
-			if (sessions && !corrected && stopReason !== "length" && !compacting) {
+			// Kept after a correction too: the session then also holds the reply that did not parse and the correction, which
+			// the conversation does not, but it is matched by the conversation's entries and answers from the same history.
+			if (sessions && stopReason !== "length" && !compacting) {
 				sessions.put({ session, key, count: turns.length + 1, digest: digestOf([...turns, message]) });
 				kept = true;
 			}
+			answered = true;
 			stream.push({ type: "done", reason: stopReason, message });
 			stream.end(message);
 		} catch (error) {
@@ -838,6 +953,13 @@ function streamKiroP(
 			fail("error", `kiro-cli failed: ${error instanceof Error ? error.message : String(error)}`);
 		} finally {
 			if (session && !kept) session.conn.dropSession(session.id);
+			if (reused && reused.session !== session) {
+				// The call ran on a fork. One that answered replaces the kept session; a failed call puts the kept session back
+				// for the retry, with a strike unless the call was aborted.
+				const strikes = (reused.strikes ?? 0) + (signal?.aborted ? 0 : 1);
+				if (!answered && parentIntact && sessions && !reused.session.conn.closed && strikes < MAX_STRIKES) sessions.put({ ...reused, strikes });
+				else reused.session.conn.dropSession(reused.session.id);
+			}
 		}
 	});
 	return stream;
@@ -851,7 +973,8 @@ function streamKiroP(
  * tool call cancels the turn. Nexo tools are described in the prompt and the reply parsed as `{ text, tool_calls }`
  * (one correction retry when it does not parse); the reply's `text` streams as it is written. A turn silent for
  * `$NEXO_KIRO_P_IDLE_MS` (120s) is cancelled; a server that dies is replaced on the next call, and a turn it dropped
- * is re-run once. Kiro bills in credits and reports no token counts, so usage is empty.
+ * is re-run once. Kiro bills in credits and reports no token counts: usage carries the credits each turn was billed
+ * (`usageCredits`) and an input-token estimate from the context fill Kiro reports, and no cost.
  */
 export function kiroPProvider(options: KiroPProviderOptions = {}): Provider {
 	const run = options.run ?? spawnRunner(options.command ?? process.env[KIRO_P_COMMAND_ENV] ?? "kiro-cli");

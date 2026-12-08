@@ -34,6 +34,8 @@ export interface EnvironmentInput {
 	shell?: string;
 	/** True when the run edits a shared directory in place (`workspace` option) instead of its own scratch copy. */
 	workspaceShared?: boolean;
+	/** A session's outputs directory: where files the user will open go, the same folder on every turn. */
+	outputsDir?: string;
 }
 
 /** The prompt's environment section: where nexo was launched, git state, platform, shell and the current local time. */
@@ -48,6 +50,11 @@ export function environmentBlock(input: EnvironmentInput): string {
 			input.workspaceShared
 				? "- The workspace is a shared directory that runs edit in place."
 				: "- The user's project files live in the launch directory. The workspace is a scratch copy for files you create; edit project files by absolute path in the launch directory.",
+		);
+	}
+	if (input.outputsDir) {
+		lines.push(
+			`- Outputs directory: ${input.outputsDir}. Every file the user is meant to open (a report, a document, an export, anything your final answer points to) goes here, by absolute path. The workspace is scratch and is a different folder on each turn, so a path into it goes stale; changes to the user's project files still go in the launch directory. Name final files by their absolute path in your answer.`,
 		);
 	}
 	lines.push(`- Platform: ${process.platform} (${type()} ${release()})`);

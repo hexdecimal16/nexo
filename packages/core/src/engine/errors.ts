@@ -20,6 +20,13 @@ export function classifyProviderError(message: string): NexoError {
 			hint: "The model kept answering outside the nexo reply format (a native tool call or an unusable JSON reply) after the automatic retries; rerun the turn or switch model",
 		});
 	}
+	if (QUOTA_EXHAUSTED.test(message)) {
+		return new NexoError({
+			code: "PROVIDER_RATE_LIMIT",
+			message,
+			hint: "The provider's plan quota is used up until it resets; switch model with /model or wait for the reset",
+		});
+	}
 	if (/\b429\b|rate.?limit|too many requests|resource.?exhausted/.test(lower)) {
 		return new NexoError({ code: "PROVIDER_RATE_LIMIT", message, retryable: true, hint: "Lower providers.<name>.maxConcurrent or retry later" });
 	}
@@ -60,11 +67,43 @@ const MAX_RETRY_ATTEMPTS = 200;
 // Transient failures pi's classifier does not know: Kiro's capacity message and the kiro-p idle stall.
 const EXTRA_TRANSIENT = /high traffic|try again|no output for \d+\s*s/i;
 const NOT_TRANSIENT = /quota|billing|usage limit/i;
+/** A plan's quota is used up until it resets: hours away, so never worth a retry. */
+const QUOTA_EXHAUSTED = /quota reached|usage limit reached|quota (is )?exhausted/i;
+
+/**
+ * Whether a model's reply is the provider's own quota notice instead of an answer. CLI providers print it as ordinary
+ * text ("Individual quota reached. Please upgrade your subscription… Resets in 52h"), which would otherwise be
+ * returned as the run's answer.
+ */
+export function isQuotaNotice(text: string): boolean {
+	const body = text.trim();
+	return body.length > 0 && body.length < 400 && QUOTA_EXHAUSTED.test(body) && /upgrade|resets? in|subscription|plan/i.test(body);
+}
 
 // The model answered outside the reply format: it called a tool natively, or its JSON reply could not be used.
 const FORMAT_FAILURE = /native tool call|reply was not a JSON object/i;
 /** Retries a streak of format failures gets: the same request usually comes back right, but a model that keeps derailing must not loop. */
 export const FORMAT_RETRIES = 2;
+
+/** Retries a streak of login failures gets: a blip on the provider's token endpoint clears in seconds, a real logout never does. */
+export const AUTH_RETRIES = 3;
+/**
+ * Retries a streak of idle stalls gets. A stalled call has already run for minutes before it fails, so a long streak
+ * costs hours and the provider's quota while producing nothing.
+ */
+export const STALL_RETRIES = 3;
+
+const STALL = /no output for \d+\s*s/i;
+
+/** Whether a failed model call was cancelled by a provider's idle watchdog. */
+export function isStallFailure(message: AssistantMessage): boolean {
+	return message.stopReason === "error" && STALL.test(message.errorMessage ?? "");
+}
+
+/** Whether a failed model call was refused for a missing or expired login. */
+export function isAuthFailure(message: AssistantMessage): boolean {
+	return message.stopReason === "error" && classifyProviderError(message.errorMessage ?? "").code === "PROVIDER_AUTH";
+}
 
 /** Whether a failed model call ended on a reply the provider could not use, as opposed to a transport or capacity error. */
 export function isFormatFailure(message: AssistantMessage): boolean {
@@ -74,13 +113,16 @@ export function isFormatFailure(message: AssistantMessage): boolean {
 /** Whether a failed model call is worth retrying: pi's transient patterns, the kiro-cli ones above and format failures. */
 export function isRetryableProviderMessage(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
+	if (QUOTA_EXHAUSTED.test(message.errorMessage)) return false;
 	if (isRetryableAssistantError(message) || isFormatFailure(message)) return true;
 	return EXTRA_TRANSIENT.test(message.errorMessage) && !NOT_TRANSIENT.test(message.errorMessage);
 }
 
 /**
- * Whether retry `attempt` (1-based, per failure streak) may run after `waitedMs` of backoff including its own delay.
- * An explicit `maxRetries` is a plain count; otherwise retries continue until `retryWindowMs` (default 30 min) of backoff.
+ * Whether retry `attempt` (1-based, per failure streak) may run after `waitedMs` including its own delay. The run loop
+ * passes the time since the streak's first failure, so calls that fail slowly (an idle stall takes minutes) use the
+ * window up; other callers pass the backoff alone. An explicit `maxRetries` is a plain count; otherwise retries
+ * continue until `retryWindowMs` (default 30 min).
  */
 export function withinRetryLimits(attempt: number, waitedMs: number, cfg: { maxRetries?: number; retryWindowMs?: number }): boolean {
 	if (cfg.maxRetries !== undefined) return attempt <= cfg.maxRetries;

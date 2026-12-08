@@ -1,11 +1,16 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { lowBudgetLine, type RunBudget } from "../cost/budget.ts";
-import { clearOldToolResults, limitImages } from "./context-trim.ts";
+import { clearFirstToolResults, countToolResults, limitImages } from "./context-trim.ts";
 import { foreignToolCallsAsText, withBudgetLine } from "./messages.ts";
 
 /** Tool results that stay in full when a request near the context window clears older ones. */
 const KEEP_RECENT_TOOL_RESULTS = 4;
+/**
+ * Once outputs were cleared, more are cleared only after this many new ones have built up. Between two clears the
+ * request's earlier messages stay byte-identical, which a prompt cache and a kept CLI session both need.
+ */
+const CLEAR_BATCH = 8;
 
 export interface ContextTrim {
 	cleared: number;
@@ -33,6 +38,8 @@ export interface ContextShaperDeps {
  */
 export class ContextShaper {
 	private readonly deps: ContextShaperDeps;
+	/** How many of the run's first tool results are cleared in every request from now on. */
+	private clearedThrough = 0;
 	private lastCleared = 0;
 
 	constructor(deps: ContextShaperDeps) {
@@ -41,14 +48,24 @@ export class ContextShaper {
 
 	shape(messages: AgentMessage[]): AgentMessage[] {
 		const { estimateTokens, compactAt, target, budget, onTrim } = this.deps;
-		let current = messages;
-		const tokens = estimateTokens(current);
-		if (tokens > compactAt * target().contextWindow) {
-			const trimmed = clearOldToolResults(current, KEEP_RECENT_TOOL_RESULTS);
-			if (trimmed.cleared > this.lastCleared) onTrim({ cleared: trimmed.cleared, tokensBefore: tokens, tokensAfter: estimateTokens(trimmed.messages) });
-			this.lastCleared = Math.max(this.lastCleared, trimmed.cleared);
-			current = trimmed.messages;
+		// What was cleared stays cleared, and the line moves in steps: a line that moved with every new tool result would
+		// change an old message in every request.
+		let trimmed = clearFirstToolResults(messages, this.clearedThrough);
+		const window = target().contextWindow;
+		const tokens = estimateTokens(trimmed.messages);
+		if (tokens > compactAt * window) {
+			const through = countToolResults(messages) - KEEP_RECENT_TOOL_RESULTS;
+			const urgent = tokens > ((compactAt + 1) / 2) * window;
+			if (through > this.clearedThrough && (this.clearedThrough === 0 || urgent || through - this.clearedThrough >= CLEAR_BATCH)) {
+				this.clearedThrough = through;
+				trimmed = clearFirstToolResults(messages, through);
+				if (trimmed.cleared > this.lastCleared) {
+					onTrim({ cleared: trimmed.cleared, tokensBefore: estimateTokens(messages), tokensAfter: estimateTokens(trimmed.messages) });
+					this.lastCleared = trimmed.cleared;
+				}
+			}
 		}
+		let current = trimmed.messages;
 		current = limitImages(current).messages;
 		current = foreignToolCallsAsText(current, target());
 		const note = lowBudgetLine(budget);

@@ -131,6 +131,33 @@ describe("ContextShaper", () => {
 		expect(JSON.stringify(messages[0])).not.toContain(CLEARED_TOOL_OUTPUT);
 	});
 
+	it("keeps earlier messages unchanged between clears and clears again only after a batch has built up", () => {
+		const onTrim = vi.fn();
+		// Each full tool output counts 1000 tokens and a cleared one nothing: the window is 10,000 and clearing starts above 5,000.
+		const estimateTokens = (m: readonly AgentMessage[]) => m.filter((x) => !JSON.stringify(x).includes(CLEARED_TOOL_OUTPUT)).length * 1000;
+		const shaper = new ContextShaper({ estimateTokens, compactAt: 0.5, target: () => ({ ...model, contextWindow: 10_000 }), budget: new RunBudget(1), onTrim });
+		const messages = [1, 2, 3, 4, 5, 6].map((n) => toolResult(big(n)));
+		const clearedIn = (shaped: AgentMessage[]) => shaped.filter((m) => JSON.stringify(m).includes(CLEARED_TOOL_OUTPUT)).length;
+		expect(clearedIn(shaper.shape(messages))).toBe(2);
+		// Two more outputs put the request over the line again (6 full), but fewer than a batch are new: nothing moves.
+		for (const n of [7, 8]) messages.push(toolResult(big(n)));
+		const before = shaper.shape(messages);
+		expect(clearedIn(before)).toBe(2);
+		expect(JSON.stringify(before.slice(0, 6))).toBe(JSON.stringify(shaper.shape(messages.slice(0, 6))));
+		// Past halfway between the line and the full window the batch is not waited for.
+		for (const n of [9, 10]) messages.push(toolResult(big(n)));
+		expect(clearedIn(shaper.shape(messages))).toBe(6);
+		expect(onTrim).toHaveBeenCalledTimes(2);
+		// A batch of new outputs moves the line without the urgency.
+		const calm = new ContextShaper({ estimateTokens: (m) => m.length * 1000, compactAt: 0.5, target: () => ({ ...model, contextWindow: 1_000_000 }), budget: new RunBudget(1), onTrim: () => {} });
+		const long = Array.from({ length: 600 }, (_, i) => toolResult(big(i)));
+		expect(clearedIn(calm.shape(long))).toBe(596);
+		for (let i = 0; i < 7; i++) long.push(toolResult(big(i)));
+		expect(clearedIn(calm.shape(long))).toBe(596);
+		long.push(toolResult(big(0)));
+		expect(clearedIn(calm.shape(long))).toBe(604);
+	});
+
 	it("adds the budget line only once the budget runs low", () => {
 		const budget = new RunBudget(1);
 		const shaper = new ContextShaper({ estimateTokens: () => 0, compactAt: 0.5, target: () => model, budget, onTrim: () => {} });

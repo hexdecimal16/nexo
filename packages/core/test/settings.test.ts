@@ -263,6 +263,7 @@ describe("config settings", () => {
 			"models.s2.effort",
 			"models.reflector",
 			"models.approver",
+			"models.decider",
 			"models.embedding",
 			"budgets.perRunUsd",
 			"budgets.perSessionUsd",
@@ -688,7 +689,7 @@ describe("judge, scoring and learning settings", () => {
 	it("sets learning.perJobUsd and memory.maxTokens with the schema's bounds", () => {
 		const f = fixture();
 		const settings = createSettings(f.options());
-		expect(settings.getSetting("learning.perJobUsd")).toMatchObject({ value: 0.15, source: "default" });
+		expect(settings.getSetting("learning.perJobUsd")).toMatchObject({ value: 0.5, source: "default" });
 		expect(settings.getSetting("memory.maxTokens")).toMatchObject({ value: 1500, source: "default" });
 		expect(settings.setSettingFromString("learning.perJobUsd", "0.3")).toMatchObject({ value: 0.3, source: "user" });
 		expect(settings.setSettingFromString("memory.maxTokens", "0")).toMatchObject({ value: 0, source: "user" });
@@ -705,7 +706,7 @@ describe("judge, scoring and learning settings", () => {
 			expectCode(() => settings.setSettingFromString(key, bad), "INVALID_REQUEST");
 		}
 		expect(read(f)).toEqual({ learning: { perJobUsd: 0.3 }, memory: { maxTokens: 2000 } });
-		expect(settings.resetSetting("learning.perJobUsd")).toMatchObject({ value: 0.15, source: "default" });
+		expect(settings.resetSetting("learning.perJobUsd")).toMatchObject({ value: 0.5, source: "default" });
 	});
 
 	it("drops the removed optimizer settings from older config files", () => {

@@ -64,6 +64,11 @@ export function previewLines(preview: string, maxLines = 3): string[] {
 	return out;
 }
 
+/** Plan credits (Kiro): two decimals, three below one credit. */
+export function credits(value: number): string {
+	return value < 1 ? value.toFixed(3) : value.toFixed(2);
+}
+
 export function usd(value: number): string {
 	return `$${value.toFixed(2)}`;
 }

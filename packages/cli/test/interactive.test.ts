@@ -160,7 +160,7 @@ describe("routing", () => {
 			const terminal = new FakeTerminal(300);
 			const done = runCli([...args], io(), { ...h, models: fauxModels([fauxAssistantMessage("hi")]), stdio: ttyStdio(), terminal, exit: vi.fn(), proc: new EventEmitter() as never });
 			await until(() => terminal.started && terminal.output().includes("nexo session"));
-			const files = expected === "runs" ? `files: ${join(h.home, "runs")}/<turn id>/workspace (carried over each turn)` : `files: ${realpathSync(h.cwd)}`;
+			const files = expected === "runs" ? `scratch: ${join(h.home, "runs")}/<turn id>/workspace (carried over each turn)` : `files: ${realpathSync(h.cwd)}`;
 			await until(() => expect(terminal.output()).toContain(files));
 			terminal.type("hello");
 			terminal.send(KEY.enter);

@@ -57,7 +57,9 @@ describe("mid-turn trim in a run", () => {
 		expect(finalContext).toContain(CLEARED_TOOL_OUTPUT);
 		const trims = events.filter((e) => e.type === "context_trim");
 		expect(trims.length).toBeGreaterThan(0);
-		expect(trims.at(-1)).toMatchObject({ cleared: 2 });
+		// The fifth output clears the first; the sixth does not move the line, which waits for a batch of new outputs.
+		expect(trims).toHaveLength(1);
+		expect(trims.at(-1)).toMatchObject({ cleared: 1 });
 		const last = trims.at(-1) as Extract<EngineEvent, { type: "context_trim" }>;
 		expect(last.tokensAfter).toBeLessThan(last.tokensBefore);
 		expect(JSON.stringify(run.messages)).not.toContain(CLEARED_TOOL_OUTPUT);

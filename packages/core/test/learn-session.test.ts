@@ -37,6 +37,40 @@ describe("learning in a session", () => {
 		session.close();
 	});
 
+	it("reports a failed learn job to the session's listener with its hint, and counts the streak", async () => {
+		const env = makeEnv({ config: { models: { s1: { provider: "faux", id: "fast" }, s2: { provider: "faux", id: "slow" }, reflector: { provider: "faux", id: "slow" } }, learning: { perJobUsd: 0.03 } } });
+		script(env, ["Turn one answer."]);
+		const session = createSession(env.deps, { cwd: cwd() });
+		const failures: { code: string; message: string; hint?: string }[] = [];
+		session.onLearnEvent = (event) => {
+			if (event.type === "job_end" && !event.ok) failures.push(event.error);
+		};
+		await session.turn("Explain the build");
+		await session.learnIdle();
+		expect(failures).toEqual([expect.objectContaining({ code: "BUDGET_EXCEEDED", hint: expect.stringContaining("learning.perJobUsd") })]);
+		expect(session.learnFailureStreak()).toMatchObject({ count: 1, error: { code: "BUDGET_EXCEEDED" } });
+		session.close();
+	});
+
+	it("gives every turn of a session the same outputs directory", async () => {
+		const env = makeEnv({ config: { learning: { enabled: false } } });
+		const systems: string[] = [];
+		const record: FauxResponseFactory = async (context) => {
+			systems.push(context.messages.filter((m) => m.role === "system").map((m) => (typeof m.content === "string" ? m.content : "")).join("\n"));
+			return fauxAssistantMessage("ok");
+		};
+		script(env, [record, record]);
+		const session = createSession(env.deps, { cwd: cwd() });
+		const first = await session.turn("one");
+		expect(first.error).toBeUndefined();
+		await session.turn("two");
+		const dir = session.outputsDir as string;
+		expect(dir).toMatch(/sessions\/[^/]+\/outputs$/);
+		expect(systems).toHaveLength(2);
+		for (const system of systems) expect(system).toContain(`Outputs directory: ${dir}`);
+		session.close();
+	});
+
 	it("writes no human lesson and enqueues nothing with learning off", async () => {
 		const env = makeEnv({ config: { learning: { enabled: false } } });
 		script(env, ["answer"]);

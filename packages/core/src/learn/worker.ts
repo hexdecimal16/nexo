@@ -24,7 +24,7 @@ export interface DrainResult {
 export type LearnEvent =
 	| { type: "job_start"; job: LearnJobRow }
 	| { type: "job_end"; job: LearnJobRow; ok: true; outcome: LearnJobOutcome }
-	| { type: "job_end"; job: LearnJobRow; ok: false; error: { code: string; message: string } };
+	| { type: "job_end"; job: LearnJobRow; ok: false; error: { code: string; message: string; hint?: string; retryable?: boolean } };
 
 export interface LearnWorkerOptions {
 	/** Defaults to `<host>:<pid>:<random>`. */
@@ -110,7 +110,12 @@ export class LearnWorker {
 				}
 				result.failed++;
 				logger.warn("learn job failed", { job_id: job.id, run_id: job.runId, error: payload });
-				this.options.onEvent?.({ type: "job_end", job, ok: false, error: { code: payload.code, message: payload.message } });
+				this.options.onEvent?.({
+					type: "job_end",
+					job,
+					ok: false,
+					error: { code: payload.code, message: payload.message, ...(payload.hint ? { hint: payload.hint } : {}), ...(payload.retryable !== undefined ? { retryable: payload.retryable } : {}) },
+				});
 			} finally {
 				this.current = null;
 			}

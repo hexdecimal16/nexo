@@ -13,7 +13,7 @@ export class Ticker {
 }
 
 /** Cuts every line to the width, so no child can make pi-tui throw on an over-wide line. */
-export function fitLines(lines: string[], width: number): string[] {
+export function fitLines(lines: readonly string[], width: number): string[] {
 	return lines.map((line) => (visibleWidth(line) > width ? truncateToWidth(line, width, "…") : line));
 }
 

@@ -201,6 +201,12 @@ const SETTING_LIST: readonly Omit<SettingDefinition, "group">[] = [
 		description: "Model that decides approvals in auto mode: s1, s2 or provider/model-id (effort defaults to low)",
 		type: { kind: "modelOrRef" },
 	},
+	{
+		key: "models.decider",
+		label: "Model decider",
+		description: "Small model asked before a fixed rule applies (escalating after tool failures, extending a run past its tool cap): s1, s2 or provider/model-id, a chat model or a decision (classifier) model such as opencode/gemini-decision-1; unset, the fixed rules apply on their own",
+		type: { kind: "modelOrRef" },
+	},
 	{ key: "models.embedding", label: "Model embedding", description: "Embedding model for memory retrieval and deduplication (provider/model-id); its price goes in pricingOverrides in config.json", type: { kind: "model" } },
 	{ key: "learning.enabled", label: "Learning", description: "Learn lessons from judged runs (on/off)", type: { kind: "boolean" } },
 	{ key: "learning.perJobUsd", label: "Learning budget per job", description: "Spending cap for one learn job, in USD", type: USD },

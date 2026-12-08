@@ -11,7 +11,7 @@ const bash = (command: string) => fauxAssistantMessage([fauxToolCall("bash", { c
 
 describe("loop guard defaults", () => {
 	it("ships a cap, a repeat limit and a verification line in the prompt", () => {
-		expect(DEFAULT_CONFIG.loop).toEqual({ maxToolCalls: 200, repeatLimit: 3 });
+		expect(DEFAULT_CONFIG.loop).toEqual({ maxToolCalls: 200, repeatLimit: 3, extendBy: 100, maxExtensions: 2, cleanupCalls: 10 });
 		expect(DEFAULT_SYSTEM_PROMPT).toContain("check the result against the instruction");
 	});
 });
@@ -76,7 +76,7 @@ describe("repeat limit", () => {
 
 describe("max tool calls", () => {
 	it("asks the agent to report once the cap is passed and keeps its answer", async () => {
-		const env = makeEnv({ config: { tools: { policy: { bash: "allow" } }, loop: { repeatLimit: 0, maxToolCalls: 2 } } });
+		const env = makeEnv({ config: { tools: { policy: { bash: "allow" } }, loop: { repeatLimit: 0, maxToolCalls: 2, cleanupCalls: 0 } } });
 		const events: EngineEvent[] = [];
 		env.deps.onEvent = (e) => events.push(e);
 		let seen = "";
@@ -98,7 +98,7 @@ describe("max tool calls", () => {
 	});
 
 	it("fails with LOOP_LIMIT when the agent keeps calling tools after the warning", async () => {
-		const env = makeEnv({ config: { tools: { policy: { bash: "allow" } }, loop: { repeatLimit: 0, maxToolCalls: 2 } } });
+		const env = makeEnv({ config: { tools: { policy: { bash: "allow" } }, loop: { repeatLimit: 0, maxToolCalls: 2, cleanupCalls: 0 } } });
 		env.faux.setResponses([bash("echo 1"), bash("echo 2"), bash("echo 3"), bash("echo 4"), bash("echo 5"), fauxAssistantMessage("never")]);
 		const result = await createEngine(env.deps).run({ instruction: "Many" });
 		expect(result.status).toBe("failed");

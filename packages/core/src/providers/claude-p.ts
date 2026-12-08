@@ -152,6 +152,15 @@ export function renderEntries(messages: readonly Message[]): string {
 	return partsText(renderEntryParts(messages));
 }
 
+/**
+ * `renderEntries` with the body of every tool result left out: what a kept CLI session is matched by. The engine
+ * replaces old tool outputs with a stub when a request nears the context window; the session already holds them in
+ * full, so that must not make the conversation look like a different one.
+ */
+export function renderEntriesForMatch(messages: readonly Message[]): string {
+	return renderEntries(messages.map((m) => (m.role === "toolResult" ? { ...m, content: [] } : m)));
+}
+
 /** Closes a rendered transcript (or the new entries of one) with the request for the next turn. */
 export const NEXT_TURN_NOTE = "Write the assistant's next turn, continuing from the last entry above.";
 

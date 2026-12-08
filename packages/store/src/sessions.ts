@@ -29,6 +29,8 @@ export interface SessionJson {
 	/** The `/budget` override; null (or absent in older files) follows `budgets.perSessionUsd`. */
 	budgetOverrideUsd?: number | null;
 	costUsd: number;
+	/** Plan credits billed by providers that bill in credits (Kiro), summed over the turns; absent until one is billed. */
+	credits?: number;
 	turns: number;
 	status: SessionStatus;
 	createdAt: string;

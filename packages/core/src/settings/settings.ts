@@ -179,7 +179,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function modelProviders(merged: Record<string, unknown>): string[] {
 	const models = merged.models;
 	if (!isPlainObject(models)) return [];
-	const specs: unknown[] = [models.s1, models.s2, ...(Array.isArray(models.judge) ? models.judge : []), models.reflector, models.approver, models.embedding];
+	const specs: unknown[] = [models.s1, models.s2, ...(Array.isArray(models.judge) ? models.judge : []), models.reflector, models.approver, models.decider, models.embedding];
 	const out: string[] = [];
 	for (const spec of specs) {
 		if (isPlainObject(spec) && typeof spec.provider === "string" && spec.provider && !out.includes(spec.provider)) out.push(spec.provider);

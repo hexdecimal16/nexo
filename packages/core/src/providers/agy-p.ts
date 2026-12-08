@@ -26,9 +26,10 @@ import {
 	type Usage,
 } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
-import { NEXT_TURN_NOTE, type PromptPart, pushText, renderEntries, renderEntryParts, renderTranscriptParts } from "./claude-p.ts";
+import { NEXT_TURN_NOTE, type PromptPart, pushText, renderEntriesForMatch, renderEntryParts, renderTranscriptParts } from "./claude-p.ts";
 import { parseReply } from "./kiro-p.ts";
 import { ReplyTextExtractor } from "./reply-text.ts";
+import { isQuotaNotice } from "../engine/errors.ts";
 
 /** Provider id: models are referenced as `agy-p/<model>`, e.g. `agy-p/gemini-4-neon` or `agy-p/claude-sonnet-5-5`. */
 export const AGY_P_PROVIDER = "agy-p";
@@ -155,7 +156,7 @@ function spawnRunner(command: string): AgyPRunner {
 }
 
 /**
- * Context nexo budgets for agy models (gpt-oss aside). The models take 1M tokens elsewhere, but `agy acp` answers an
+ * Context nexo budgets for agy models. The models take 1M tokens elsewhere, but `agy acp` answers an
  * empty turn somewhere past ~210k tokens (seen working at 210k, failing at 315k), so nexo must compact before that.
  */
 const AGY_CONTEXT = 200_000;
@@ -163,20 +164,18 @@ const AGY_CONTEXT = 200_000;
 /**
  * Antigravity CLI base model ids (the `model` config option in `agy acp`), paired with display name, context window and
  * the highest `thought_level` the model offers (`null`: no `thought_level` option, so no reasoning effort). Antigravity
- * uses account quota rather than API billing, so cost stays zero.
+ * uses account quota rather than API billing, so cost stays zero. The list follows `agy models`: agy 1.5.25 answers
+ * "Unknown model ID" for Gemini 4 Argon, Gemini 3.8 Flash and GPT-OSS 120B, which earlier versions served.
  */
 const AGY_MODELS: readonly (readonly [id: string, displayName: string, contextWindow: number, topLevel: "high" | "xhigh" | null])[] = [
 	["gemini-4-neon", "Gemini 4 Neon", AGY_CONTEXT, "xhigh"],
 	["gemini-4-carbon", "Gemini 4 Carbon", AGY_CONTEXT, "high"],
-	["gemini-4-argon", "Gemini 4 Argon", AGY_CONTEXT, "high"],
 	["gemini-4-hydrogen", "Gemini 4 Hydrogen", AGY_CONTEXT, "xhigh"],
-	["gemini-3.8-flash", "Gemini 3.8 Flash", AGY_CONTEXT, "high"],
 	["gemini-pro-orchestrator-neon", "Orchestrator (Neon)", AGY_CONTEXT, null],
 	["gemini-pro-orchestrator", "Orchestrator (Carbon)", AGY_CONTEXT, null],
 	["gemini-pro-orchestrator-argon", "Orchestrator (Argon)", AGY_CONTEXT, null],
 	["claude-opus-5-5", "Claude Opus 5.5", AGY_CONTEXT, "high"],
 	["claude-sonnet-5-5", "Claude Sonnet 5.5", AGY_CONTEXT, "high"],
-	["gpt-oss-120b-medium", "GPT-OSS 120B (Medium)", 128_000, null],
 ];
 
 /**
@@ -798,12 +797,12 @@ interface Reusable {
 	key: string;
 	/** How many conversation entries the session has seen, its own last reply included. */
 	count: number;
-	/** Digest of those entries as rendered, so a conversation that was compacted or trimmed since does not match. */
+	/** Digest of those entries without tool output: a compacted conversation does not match, one with cleared tool outputs does. */
 	digest: string;
 }
 
 function digestOf(messages: readonly Message[]): string {
-	return createHash("sha256").update(renderEntries(messages)).digest("hex");
+	return createHash("sha256").update(renderEntriesForMatch(messages)).digest("hex");
 }
 
 /** Entries a kept session has not seen yet, closed with the request for the next turn. */
@@ -1118,7 +1117,8 @@ function streamAgyP(
 		/** The session the call ends on; closed afterwards unless it is kept for reuse. */
 		let session: Session | undefined;
 		let kept = false;
-		let corrected = false;
+		/** The turn took a correction for a native tool call, which stays in the session as a cancelled call. */
+		let nativeCorrected = false;
 		try {
 			stream.push({ type: "start", partial: snapshot() });
 
@@ -1163,7 +1163,7 @@ function streamAgyP(
 			// A native tool call: correct it once in the same session (it keeps the transcript and its cache) rather
 			// than failing back to the engine, which would resend the whole transcript to a fresh session.
 			if (useTools && outcome.nativeCall) {
-				corrected = true;
+				nativeCorrected = true;
 				outcome = await runOnce(session, nativeRetryNote(outcome.nativeCall), !partial.content.some((b) => b.type === "text"));
 				usage = addUsage(usage, outcome.usage);
 				if (outcome.aborted || signal?.aborted) return fail("aborted", "Request was aborted", usage);
@@ -1171,6 +1171,8 @@ function streamAgyP(
 			if (outcome.error) return fail("error", `agy failed: ${outcome.error}`, usage);
 			// No text, no calls and no usage: agy declined the prompt without saying why, as it does past its context limit.
 			if (!outcome.text.trim() && outcome.recoveredCalls.length === 0 && usage.totalTokens === 0) return fail("error", `agy failed: ${AGY_P_EMPTY_REPLY}`, usage);
+			// agy prints its quota notice as the reply; it is a failure, not an answer.
+			if (outcome.recoveredCalls.length === 0 && isQuotaNotice(outcome.text)) return fail("error", `agy failed: ${outcome.text.trim().replace(/\s+/g, " ")}`, usage);
 
 			let stopReason: "stop" | "length" | "toolUse" = outcome.stopReason === "max_tokens" ? "length" : "stop";
 			if (useTools) {
@@ -1182,7 +1184,6 @@ function streamAgyP(
 				if (!reply) {
 					// Same session, so the model still has the transcript: only the correction is sent. Text the first
 					// attempt already streamed is not streamed again.
-					corrected = true;
 					outcome = await runOnce(session, RETRY_NOTE, !partial.content.some((b) => b.type === "text"));
 					usage = addUsage(usage, outcome.usage);
 					if (outcome.aborted || signal?.aborted) return fail("aborted", "Request was aborted", usage);
@@ -1212,10 +1213,11 @@ function streamAgyP(
 				emitText(outcome.text);
 			}
 			const message: AssistantMessage = { ...snapshot(), usage, stopReason };
-			// Kept for the conversation's next call unless it took a correction, was cut off, may not have settled, holds a
-			// cancelled native call, or is close to what agy accepts.
+			// Kept for the conversation's next call unless it was cut off, may not have settled, holds a cancelled native call,
+			// or is close to what agy accepts. A session that took a format correction is kept too: it is matched by the
+			// conversation's entries, and resending the whole transcript costs more than the stray reply it holds.
 			const held = contextUsed ?? outcome.usage.input + outcome.usage.cacheRead + outcome.usage.cacheWrite + outcome.usage.output;
-			if (keep && session && !corrected && stopReason !== "length" && !outcome.unsettled && outcome.recoveredCalls.length === 0 && held < REUSE_MAX_CONTEXT && !session.conn.closed) {
+			if (keep && session && !nativeCorrected && stopReason !== "length" && !outcome.unsettled && outcome.recoveredCalls.length === 0 && held < REUSE_MAX_CONTEXT && !session.conn.closed) {
 				keep.put({ session, key, count: turns.length + 1, digest: digestOf([...turns, message]) });
 				kept = true;
 			}

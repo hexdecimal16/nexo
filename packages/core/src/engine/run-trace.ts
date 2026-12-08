@@ -1,4 +1,5 @@
 import type { AfterToolCallContext, AfterToolCallResult, AgentEvent } from "@earendil-works/pi-agent-core";
+import { usageCredits } from "../cost/credits.ts";
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { RunDir } from "@nexo/store";
 import type { Redactor } from "@nexo/telemetry";
@@ -175,6 +176,8 @@ export class RunTrace {
 						// Time to the first streamed output (thinking included) and to the first answer text; absent when nothing streamed.
 						firstChunkMs: this.firstChunkMs ?? undefined,
 						firstTextMs: this.firstTextMs ?? undefined,
+						// Plan credits the provider billed for the call (Kiro); absent for providers that bill by token.
+						credits: usageCredits(msg.usage) || undefined,
 						content: contentRef ? undefined : content,
 					},
 				});

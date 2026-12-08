@@ -1,5 +1,5 @@
-import { realpathSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdirSync, realpathSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import type { AssistantMessage, ImageContent, Message } from "@earendil-works/pi-ai";
 import { type Effort, EFFORTS, isEffort, parseModelRef } from "@nexo/router";
 import {
@@ -8,6 +8,8 @@ import {
 	getSpent,
 	latestSessionRunId,
 	latestSessionRunWorkspace,
+	type LearnFailureStreak,
+	learnFailureStreak,
 	deleteSessionRow,
 	listSessionRows,
 	maxSessionTurn,
@@ -42,7 +44,7 @@ import {
 	type SteeringControl,
 } from "../engine/run.ts";
 import type { RunMemoryContext } from "../learn/context.ts";
-import { LearnWorker } from "../learn/worker.ts";
+import { type LearnEvent, LearnWorker } from "../learn/worker.ts";
 import {
 	activeMessageLines,
 	buildHistory,
@@ -177,6 +179,11 @@ export class Session {
 	/** Runs this process's learn jobs in the background after each turn and verdict (spec §8.1). */
 	private learner: LearnWorker;
 	/**
+	 * Called for each learn job this session's worker starts and ends. Learning runs after the turn, in the background:
+	 * without a listener a failing job is only a line in the log file.
+	 */
+	onLearnEvent: ((event: LearnEvent) => void) | undefined;
+	/**
 	 * The memories retrieved at this process's first turn, injected unchanged into every later turn (also after /clear
 	 * and compaction), so the system prompt and its prompt cache stay the same (spec §8.3).
 	 */
@@ -193,7 +200,7 @@ export class Session {
 		this.lock = lock;
 		this.configHash = deps.configHash;
 		this.env = this.buildEnv(deps);
-		this.learner = new LearnWorker(this.env);
+		this.learner = new LearnWorker(this.env, { onEvent: (event) => this.onLearnEvent?.(event) });
 		this.save();
 	}
 
@@ -236,6 +243,10 @@ export class Session {
 	}
 	get costUsd(): number {
 		return this.state.costUsd;
+	}
+	/** Plan credits billed over the session by providers that bill in credits (Kiro); 0 when none were. */
+	get credits(): number {
+		return this.state.credits ?? 0;
 	}
 	/** The session cap: the `/budget` override, else `budgets.perSessionUsd` of the session's config. */
 	get budgetUsd(): number {
@@ -331,6 +342,22 @@ export class Session {
 	get running(): boolean {
 		return this.busy;
 	}
+	/**
+	 * Where the session's final files go: one folder for all its turns, unlike the per-turn workspaces. Null for a
+	 * session on a shared `--workspace`, whose files already stay in one place.
+	 */
+	get outputsDir(): string | null {
+		return this.state.workspace === null ? join(this.dir.root, "outputs") : null;
+	}
+	private ensureOutputsDir(): string {
+		const dir = join(this.dir.root, "outputs");
+		mkdirSync(dir, { recursive: true });
+		return dir;
+	}
+	/** The run of same-coded failures learning is on across all sessions, or null when its latest job succeeded. */
+	learnFailureStreak(): LearnFailureStreak | null {
+		return this.env.deps.config.learning.enabled ? learnFailureStreak(this.deps.db) : null;
+	}
 	/** `!` commands waiting to go to the model with the next turn. */
 	get pendingShellCount(): number {
 		return this.state.pendingShell?.length ?? 0;
@@ -415,6 +442,7 @@ export class Session {
 					turnIndex,
 					...(workspace !== null ? { workspace } : {}),
 					projectDir: this.state.cwd,
+					...(workspace === null ? { outputsDir: this.ensureOutputsDir() } : {}),
 					...(previous ? { workspaceFrom: previous } : {}),
 					...(this.state.model ? { model: this.state.model } : {}),
 					...(this.continuesOnS2 ? { startOnS2: true } : {}),
@@ -610,7 +638,7 @@ export class Session {
 		this.dir = new SessionDir(this.dir.root, this.id, redact);
 		this.env = this.buildEnv(this.deps);
 		const previous = this.learner;
-		this.learner = new LearnWorker(this.env);
+		this.learner = new LearnWorker(this.env, { onEvent: (event) => this.onLearnEvent?.(event) });
 		void previous.stop();
 	}
 
@@ -661,6 +689,7 @@ export class Session {
 		this.appendLines(messages.map((message) => ({ type: "message", turnIndex, message })));
 		this.state.turns = turnIndex;
 		this.state.costUsd += result.costUsd;
+		if (result.credits) this.state.credits = (this.state.credits ?? 0) + result.credits;
 		// S2 work that stopped unfinished (out of budget, failed, aborted, or a failed S2 continuation) goes on on S2 in
 		// the next turn; a finished S2 turn, or one on a model the user chose, does not carry.
 		const stoppedOnS2 = result.model?.role === "s2" && result.status !== "succeeded";

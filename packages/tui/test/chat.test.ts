@@ -581,7 +581,7 @@ describe("! shell commands", () => {
 describe("where files go", () => {
 	it("names each turn's run folder as where files go, on start and in /help", async () => {
 		const h = await startHarness({ columns: 300 });
-		const line = `files: ${h.paths.runs}/<turn id>/workspace (carried over each turn)`;
+		const line = `scratch: ${h.paths.runs}/<turn id>/workspace (carried over each turn)`;
 		await until(() => expect(h.terminal.output()).toContain(line));
 		submit(h.terminal, "/help");
 		await until(() => expect(h.terminal.output().split(line)).toHaveLength(3));
@@ -615,7 +615,7 @@ describe("where files go", () => {
 		await first.done;
 		const again = makeHarness({ reuse: { paths: first.paths, cwd: first.cwd }, resume: id, columns: 300 });
 		const done = again.start();
-		await until(() => expect(again.terminal.output()).toContain(`files: ${first.paths.runs}/<turn id>/workspace (carried over each turn)`));
+		await until(() => expect(again.terminal.output()).toContain(`scratch: ${first.paths.runs}/<turn id>/workspace (carried over each turn)`));
 		again.terminal.send(KEY.ctrlD);
 		await done;
 	});

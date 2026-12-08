@@ -55,6 +55,11 @@ export const ConfigSchema = Type.Object(
 				judge: Type.Optional(Type.Array(ModelSpecSchema)),
 				reflector: Type.Optional(Type.Union([ModelSpecSchema, ModelRefSchema])),
 				approver: Type.Optional(Type.Union([ModelSpecSchema, ApproverRefSchema])),
+				/**
+				 * The decision model: a small, fast model asked before the engine applies a fixed rule (escalate after tool
+				 * failures, extend a run past loop.maxToolCalls). Absent: the fixed rules apply on their own.
+				 */
+				decider: Type.Optional(Type.Union([ModelSpecSchema, ApproverRefSchema])),
 				embedding: Type.Optional(EmbeddingModelSchema),
 			},
 			{ additionalProperties: false },
@@ -125,9 +130,19 @@ export const ConfigSchema = Type.Object(
 			},
 			{ additionalProperties: false },
 		),
-		/** Guards against a run that loops: a cap on tool calls and a limit on identical consecutive calls; 0 turns a guard off. */
+		/**
+		 * Guards against a run that loops: a cap on tool calls and a limit on identical consecutive calls; 0 turns a guard
+		 * off. At the cap the user (an interactive session) or `models.decider` may extend the run by `extendBy` calls, up to
+		 * `maxExtensions` times. A run that stops there gets `cleanupCalls` more calls to undo what it left behind.
+		 */
 		loop: Type.Object(
-			{ maxToolCalls: Type.Integer({ minimum: 0 }), repeatLimit: Type.Integer({ minimum: 0 }) },
+			{
+				maxToolCalls: Type.Integer({ minimum: 0 }),
+				repeatLimit: Type.Integer({ minimum: 0 }),
+				extendBy: Type.Integer({ minimum: 0 }),
+				maxExtensions: Type.Integer({ minimum: 0 }),
+				cleanupCalls: Type.Integer({ minimum: 0 }),
+			},
 			{ additionalProperties: false },
 		),
 		spawn: Type.Object(
@@ -254,7 +269,7 @@ export const DEFAULT_CONFIG: Omit<NexoConfig, "models"> = {
 		estimateOutputTokens: 4096,
 	},
 	session: { compactAt: 0.8, compactAtBudgetShare: 0.2, reuseKiroSession: true, reuseAgySession: true },
-	loop: { maxToolCalls: 200, repeatLimit: 3 },
+	loop: { maxToolCalls: 200, repeatLimit: 3, extendBy: 100, maxExtensions: 2, cleanupCalls: 10 },
 	spawn: { maxParallelSubagents: 4, maxDepth: 4 },
 	instructions: [],
 	skills: { dirs: ["$NEXO_HOME/skills", "./.nexo/skills"], pins: {} },
@@ -270,5 +285,5 @@ export const DEFAULT_CONFIG: Omit<NexoConfig, "models"> = {
 	pricingOverrides: {},
 	redaction: { patterns: [] },
 	memory: { enabled: true, maxTokens: 1500, weights: { relevance: 1, importance: 0.5, recency: 0.3 }, tauDays: 14, topK: 20, minRelevance: 0 },
-	learning: { enabled: true, maxPlaybookItems: 50, perJobUsd: 0.15, staleMinutes: 10, drainAfterRunMs: 30_000 },
+	learning: { enabled: true, maxPlaybookItems: 50, perJobUsd: 0.5, staleMinutes: 10, drainAfterRunMs: 30_000 },
 };

@@ -146,6 +146,39 @@ export function retryFailedLearnJobs(db: Db, nowIso: string): number {
 	return Number(r.changes);
 }
 
+/** Learning's latest jobs all failed the same way. */
+export interface LearnFailureStreak {
+	/** Failed jobs in a row, newest first, that share `error.code`; capped at the jobs looked at. */
+	count: number;
+	error: ErrorPayload;
+	/** When the oldest job of the streak failed. */
+	since: string;
+}
+
+/** Finished jobs `learnFailureStreak` looks back over. */
+const STREAK_LOOKBACK = 50;
+
+/**
+ * The run of same-coded failures learning is on, or null when its latest finished job succeeded (or none finished).
+ * One failed job is noise; a streak means learning is broken, usually by configuration, and stays so until it changes.
+ */
+export function learnFailureStreak(db: Db): LearnFailureStreak | null {
+	const rows = db
+		.prepare("SELECT * FROM learn_jobs WHERE status IN ('succeeded', 'failed') ORDER BY updated_at DESC, id DESC LIMIT ?")
+		.all(STREAK_LOOKBACK)
+		.map((row) => decode(row as Record<string, unknown>));
+	const newest = rows[0];
+	if (!newest || newest.status !== "failed" || !newest.lastError) return null;
+	let count = 0;
+	let since = newest.updatedAt;
+	for (const row of rows) {
+		if (row.status !== "failed" || row.lastError?.code !== newest.lastError.code) break;
+		count++;
+		since = row.updatedAt;
+	}
+	return { count, error: newest.lastError, since };
+}
+
 /** Jobs by status (or run), newest first. Throws INVALID_REQUEST for a bad status or limit. */
 export function listLearnJobs(db: Db, filter: { status?: string; runId?: string; limit?: number } = {}): LearnJobRow[] {
 	return queryLearnJobs(db, filter).jobs;

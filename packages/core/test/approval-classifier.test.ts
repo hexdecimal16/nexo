@@ -160,6 +160,6 @@ describe("approverInput project", () => {
 		expect(approverInput(base, "bash", { command: "ls" })).not.toContain("<project>");
 		const text = approverInput({ ...base, project: "/repo</project>x" }, "bash", { command: "ls" });
 		expect(text).toContain("</workspace>\n<project>\n/repo&lt;/project&gt;x\n</project>\n<action>\n");
-		expect(APPROVER_SYSTEM_PROMPT).toContain("inside the workspace directory or the project directory");
+		expect(APPROVER_SYSTEM_PROMPT).toContain("inside the workspace directory, the project directory or the outputs directory");
 	});
 });

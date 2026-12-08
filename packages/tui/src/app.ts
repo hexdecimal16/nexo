@@ -25,7 +25,7 @@ import { createAutocompleteProvider } from "./file-autocomplete.ts";
 import { ImageAttachments, readClipboardImage, withImageLabels } from "./image-attachments.ts";
 import { createSessionPickerScreen, type SessionChoice } from "./session-picker.ts";
 import { SettingsScreen, type SettingsScreenMode } from "./settings-screen.ts";
-import { escapeControl, escapeControlKeepLines, formatError, oneLine, toolSummary, usd } from "./text.ts";
+import { credits, escapeControl, escapeControlKeepLines, formatError, oneLine, toolSummary, usd } from "./text.ts";
 import { editorTheme, markdownTheme, shellBorder, style } from "./theme.ts";
 
 /** Shortens a path under the user's home directory to `~/…`. */
@@ -35,9 +35,20 @@ function tildePath(path: string): string {
 }
 
 /** Where the session's files go: the `--workspace` folder, else each turn's run folder. Control-escaped. */
-function filesLine(session: Pick<Session, "workspace" | "runsDir">): string {
+function filesLine(session: Pick<Session, "workspace" | "runsDir" | "outputsDir">): string {
 	if (session.workspace !== null) return `files: ${escapeControl(tildePath(session.workspace))}`;
-	return `files: ${escapeControl(tildePath(session.runsDir))}/<turn id>/workspace (carried over each turn)`;
+	const outputs = session.outputsDir ? `final files: ${escapeControl(tildePath(session.outputsDir))} · ` : "";
+	return `${outputs}scratch: ${escapeControl(tildePath(session.runsDir))}/<turn id>/workspace (carried over each turn)`;
+}
+
+/** Failed learn jobs in a row from which the header warns that learning is broken. */
+const LEARN_STREAK_WARN = 3;
+
+/** One line saying learning is failing and what fixes it. Control-escaped. */
+export function learnFailureLine(error: { code: string; message: string; hint?: string }, streak?: { count: number; since: string }): string {
+	const head = streak ? `learning is not working: its last ${streak.count} jobs failed (since ${streak.since.slice(0, 10)})` : "learning from this turn failed";
+	const hint = error.hint ? ` — ${escapeControl(oneLine(error.hint, 200))}` : "";
+	return `⚠ ${head}: ${escapeControl(oneLine(error.message, 240))}${hint}`;
 }
 
 export interface InteractiveOptions {
@@ -174,6 +185,11 @@ class InteractiveApp {
 	private replacingPaths = false;
 	private readonly queueView = new QueuedList(() => this.queued.map((q) => q.text));
 	private turnCost = 0;
+	/** Error codes of learn-job failures already shown in this TUI. */
+	private readonly learnFailuresShown = new Set<string>();
+	/** Plan credits (Kiro) of the running turn and of the last finished one. */
+	private turnCredits = 0;
+	private lastTurnCredits = 0;
 	private lastTurnCost = 0;
 	/** The last turn's approver spend: shown by /cost, never counted against a budget. */
 	private lastTurnApprovalCost = 0;
@@ -347,8 +363,28 @@ class InteractiveApp {
 			),
 		);
 		this.say(filesLine(session));
+		this.watchLearning(session);
 		if (resumed) this.renderTranscript(session.transcript());
 		this.say(`${resumed ? `resumed after ${session.turns} turn${session.turns === 1 ? "" : "s"} · ` : ""}/help for commands · esc or ctrl-c stops a turn · ctrl-d quits`);
+	}
+
+	/**
+	 * Learning runs in the background after each turn, so its failures are shown here: a warning in the header when the
+	 * latest jobs all failed the same way, and one line the first time a job of this session fails with each error code
+	 * (a broken setting fails every job; repeating it after every turn would be noise).
+	 */
+	private watchLearning(session: Session): void {
+		const streak = session.learnFailureStreak();
+		if (streak && streak.count >= LEARN_STREAK_WARN) {
+			this.learnFailuresShown.add(streak.error.code);
+			this.chat.addChild(new Block(learnFailureLine(streak.error, streak), style.yellow, "  "));
+		}
+		session.onLearnEvent = (event) => {
+			if (event.type !== "job_end" || event.ok || this.learnFailuresShown.has(event.error.code)) return;
+			this.learnFailuresShown.add(event.error.code);
+			this.chat.addChild(new Block(learnFailureLine(event.error), style.yellow, "  "));
+			this.tui.requestRender();
+		};
 	}
 
 	/** Replays a resumed conversation: user messages, assistant text and tool calls. */
@@ -400,7 +436,10 @@ class InteractiveApp {
 		const fraction = session.contextFraction;
 		const ctx = fraction === null ? "ctx –" : `ctx ${Math.round(fraction * 100)}%`;
 		const score = !this.running && this.lastScore ? [this.lastScore] : [];
-		const parts = [escapeControl(model), escapeControl(effort), ...(session.allowAll ? ["allow-all"] : session.autoApprove ? ["auto"] : []), `turn ${usd(turn)}`, ...score, `session ${usd(spent)}/${usd(session.budgetUsd)}`, ctx];
+		// Credit-billed providers (Kiro) have no dollar price: their usage shows next to the dollars the other calls cost.
+		const sessionCredits = session.credits + (this.running ? this.turnCredits : 0);
+		const credit = sessionCredits > 0 ? [`${credits(sessionCredits)} credits`] : [];
+		const parts = [escapeControl(model), escapeControl(effort), ...(session.allowAll ? ["allow-all"] : session.autoApprove ? ["auto"] : []), `turn ${usd(turn)}`, ...score, `session ${usd(spent)}/${usd(session.budgetUsd)}`, ...credit, ctx];
 		return style.gray(parts.join(" · ")) + (this.running ? style.cyan(" · running…") : "");
 	}
 
@@ -612,6 +651,7 @@ class InteractiveApp {
 		this.turnAbort = abort;
 		this.running = true;
 		this.turnCost = 0;
+		this.turnCredits = 0;
 		this.lastScore = null;
 		this.currentText = null;
 		this.tools.clear();
@@ -637,6 +677,7 @@ class InteractiveApp {
 		}
 		if (result) {
 			this.lastTurnCost = result.costUsd;
+			this.lastTurnCredits = result.credits ?? 0;
 			this.lastTurnApprovalCost = result.approvalCostUsd ?? 0;
 			this.lastScore = scoreSummary(result);
 			if (result.status === "aborted") this.say("interrupted");
@@ -761,6 +802,7 @@ class InteractiveApp {
 			}
 			case "llm_end":
 				this.turnCost += event.costUsd;
+				this.turnCredits += event.credits ?? 0;
 				break;
 			case "escalation": {
 				if (event.depth !== 0) return;
@@ -797,11 +839,17 @@ class InteractiveApp {
 				this.chat.addChild(new Block(`score ${escapeControl(oneLine(event.scorer, 60))}: ${scoreVerdict(event)}`, style.gray, "  "));
 				break;
 			}
+			case "loop_extended": {
+				this.currentText = null;
+				const who = event.by === "user" ? "you allowed" : "the decision model allowed";
+				this.chat.addChild(new Block(`tool-call cap reached after ${event.calls} calls; ${who} more (new cap ${event.limit})${event.by === "decider" && event.reason ? ` — ${escapeControl(oneLine(event.reason, 160))}` : ""}`, style.gray, "  "));
+				break;
+			}
 			case "loop_guard": {
 				this.currentText = null;
 				const what =
 					event.kind === "max_tool_calls"
-						? `tool-call cap reached (loop.maxToolCalls ${event.limit}); the agent was asked to report`
+						? `tool-call cap reached (${event.limit} calls); the agent was asked to clean up and report`
 						: `blocked ${escapeControl(oneLine(event.toolName, 40))}: ${event.count} identical calls in a row (loop.repeatLimit ${event.limit})`;
 				this.chat.addChild(new Block(`⚠ ${what}`, style.yellow, "  "));
 				break;
@@ -882,7 +930,7 @@ class InteractiveApp {
 					break;
 				case "cost":
 					this.say(
-						`session ${usd(session.costUsd)} of ${usd(session.budgetUsd)} (${usd(session.remainingUsd)} left) · last turn ${usd(this.lastTurnCost)}${this.lastTurnApprovalCost > 0 ? ` (+ ${usd(this.lastTurnApprovalCost)} approvals, not budgeted)` : ""} · ${session.turns} turn${session.turns === 1 ? "" : "s"}`,
+						`session ${usd(session.costUsd)} of ${usd(session.budgetUsd)} (${usd(session.remainingUsd)} left) · last turn ${usd(this.lastTurnCost)}${this.lastTurnApprovalCost > 0 ? ` (+ ${usd(this.lastTurnApprovalCost)} approvals, not budgeted)` : ""} · ${session.turns} turn${session.turns === 1 ? "" : "s"}${session.credits > 0 ? ` · ${credits(session.credits)} plan credits (last turn ${credits(this.lastTurnCredits)}); credit-billed calls have no dollar price` : ""}`,
 					);
 					break;
 				case "budget": {
@@ -1063,6 +1111,7 @@ class InteractiveApp {
 		// The editor's up-arrow history is deliberately not reloaded here: it belongs to the project nexo was started in.
 		this.session = next;
 		this.turnCost = 0;
+		this.turnCredits = 0;
 		this.lastTurnCost = 0;
 		this.lastTurnApprovalCost = 0;
 		this.lastScore = null;

@@ -13,6 +13,28 @@ export const DEFAULT_JUDGE_RUBRIC = `Grade the agent's work on the user's instru
 4. focused: the answer is as long as the task needs. Length and confident tone earn no credit.
 Score from 0 to 1: 1 = fully done and correct, 0.5 = partly done or partly wrong, 0 = not done or wrong.`;
 
+/** Longest earlier conversation shown to the judge, in characters (head and tail kept). */
+export const MAX_CONVERSATION_CHARS = 8000;
+
+/** Criteria of the default rubric that decide whether the work was done: failing one fails the verdict whatever else passed. */
+export const REQUIRED_CRITERIA: readonly string[] = ["completes_instruction", "correct"];
+/** The most a verdict scores when a required criterion failed. */
+const REQUIRED_FAILED_CAP = 0.5;
+
+/**
+ * A verdict's score, derived from its criteria: the share that passed, capped at 0.5 when a required criterion failed.
+ * Judges asked for one number answer 0, 0.5 or 1 almost every time, and take the same half point off for a wordy
+ * answer as for unfinished work; the criteria they also return separate the two. With fewer than two criteria there
+ * is nothing to derive from and the judge's own number stands.
+ */
+export function criteriaScore(verdict: { score: number; criteria: readonly { name: string; passed: boolean }[] }): number {
+	const { criteria } = verdict;
+	if (criteria.length < 2) return verdict.score;
+	const share = criteria.filter((c) => c.passed).length / criteria.length;
+	const requiredFailed = criteria.some((c) => !c.passed && REQUIRED_CRITERIA.includes(c.name.trim().toLowerCase()));
+	return requiredFailed ? Math.min(share, REQUIRED_FAILED_CAP) : share;
+}
+
 /** Longest final output shown to the judge, in characters (head and tail kept). */
 export const MAX_JUDGED_OUTPUT_CHARS = 20_000;
 
@@ -66,6 +88,7 @@ export function dataBlock(label: string, content: string): string {
 }
 
 const SCORE_SYSTEM = `You are an impartial judge of an AI agent's work. Grade only against the rubric. Judge the work, not its style: do not reward length, confidence or polish.
+When a "Conversation before the instruction" block is present, the instruction is the latest message of that conversation: read it in that context. An answer may rely on what earlier turns established, and facts from them are not invented. A short follow-up ("continue", "check now", "status?") asks for the next step of the work in progress.
 ${DATA_BLOCK_NOTE}
 Reply with only a JSON object, no prose and no code fence:
 {"score": <number from 0 to 1>, "criteria": [{"name": "<criterion>", "passed": <true|false>, "note": "<one sentence>"}], "rationale": "<two to four sentences>"}`;
@@ -85,6 +108,7 @@ export function composeRubric(generic: string, specific: string | undefined): st
 export function scorePrompt(input: ScoreInput, rubric: string): string {
 	return [
 		`# Rubric\n${rubric}`,
+		...(input.conversation?.trim() ? [`# Conversation before the instruction\n${dataBlock("conversation", clip(input.conversation, MAX_CONVERSATION_CHARS))}`] : []),
 		`# Instruction\n${dataBlock("instruction", input.instruction)}`,
 		...(input.reference ? [`# Reference answer or feedback\n${dataBlock("reference", input.reference)}`] : []),
 		`# Trajectory summary\n${dataBlock("trajectory", renderTrajectory(input.trajectory))}`,
@@ -198,6 +222,8 @@ export interface JudgeOptions {
 interface MemberVote {
 	model: string;
 	score: number | null;
+	/** The number the judge itself gave, before the score was derived from its criteria. */
+	judgeScore?: number;
 	passed: boolean | null;
 	criteria?: ScoreCriterionResult[];
 	rationale?: string;
@@ -243,6 +269,18 @@ export function judgeScorer(options: JudgeOptions): Scorer {
 		type: "llm_judge",
 		score: async (input, signal) => {
 			const rubric = composeRubric(options.rubric, input.rubric ?? options.extraRubric);
+			// Nothing to grade: no model is asked, and the verdict says why.
+			if (!input.finalOutput.trim()) {
+				return {
+					value: 0,
+					passed: false,
+					rationale: "The run ended without a final answer.",
+					criteria: [{ name: "completes_instruction", passed: false, note: "The final output is empty." }],
+					costUsd: 0,
+					model: key,
+					details: { panel: options.models.length > 1, votes: [], skipped: "empty_output", rubric },
+				};
+			}
 			const request: JudgeRequest = { system: SCORE_SYSTEM, user: scorePrompt(input, rubric), purpose: "score" };
 			const settled = await Promise.allSettled(
 				options.models.map((m) => completeStructured<JudgeVerdict>(options.caller, m, request, JudgeVerdictSchema, signal)),
@@ -259,7 +297,8 @@ export function judgeScorer(options: JudgeOptions): Scorer {
 					const v = outcome.value;
 					costUsd += v.costUsd;
 					costUnknown ||= v.costUnknown;
-					votes.push({ model, score: v.value.score, passed: v.value.score >= options.passThreshold, criteria: v.value.criteria, rationale: v.value.rationale, repaired: v.repaired });
+					const score = criteriaScore(v.value);
+					votes.push({ model, score, judgeScore: v.value.score, passed: score >= options.passThreshold, criteria: v.value.criteria, rationale: v.value.rationale, repaired: v.repaired });
 					files[`${options.name}-${slug}.json`] = JSON.stringify({ model, replies: v.replies }, null, 2);
 				} else {
 					const error = outcome.reason;

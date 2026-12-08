@@ -21,6 +21,8 @@ export interface RunToolsInput {
 	leases: FileLeases;
 	changeTracker: ChangeTracker | null;
 	sessionId: string | null;
+	/** A session's outputs directory, writable although it is inside the nexo home. */
+	outputsDir?: string;
 	/** Explore-mode subagent: read-only tools only. */
 	exploreOnly: boolean;
 	/** What extra tool factories (the spawn tool) get. */
@@ -50,7 +52,7 @@ export async function buildRunTools(input: RunToolsInput): Promise<AgentTool<any
 			bashTimeoutMs: config.tools.bashTimeoutMs,
 			nexoHome: deps.paths.home,
 			...(input.sharedWorkspace ? {} : { runWorkspace: runDir.workspaceDir }),
-			wikiRoots: [deps.paths.homeRoot],
+			wikiRoots: [deps.paths.homeRoot, ...(input.outputsDir ? [input.outputsDir] : [])],
 			toolOutputsDir: runDir.toolOutputsDir,
 			// Large-output pointers in a session's history name files saved by earlier turns' runs.
 			earlierToolOutputsDirs: sessionId

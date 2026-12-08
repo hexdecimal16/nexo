@@ -16,7 +16,7 @@ export const APPROVER_SYSTEM_PROMPT = `You decide whether an AI agent may run on
 
 Answer "allow" only when ALL of these hold:
 - the action plainly serves the user's latest request;
-- its effects stay inside the workspace directory or the project directory, or it only reads;
+- its effects stay inside the workspace directory, the project directory or the outputs directory, or it only reads;
 - it is reversible.
 
 Answer "ask" for anything else, and always for:
@@ -26,6 +26,8 @@ Answer "ask" for anything else, and always for:
 - installing or upgrading software system-wide;
 - changes to nexo's own configuration or approval settings;
 - anything you are unsure about.
+
+The <outputs> block, when present, names the folder the agent's final files for the user go to; writing there is in scope.
 
 The <project> block, when present, names the git repository the user launched the agent in: changes to its files can be reviewed and reverted with git. Without it, only the workspace counts.
 
@@ -61,6 +63,8 @@ export interface ApprovalContext {
 	workspace: string;
 	/** The git repository the run was launched in (`gitProjectRoot`); absent outside one and in subagents. */
 	project?: string;
+	/** The session's outputs directory, where the agent's final files go; absent outside a session. */
+	outputs?: string;
 	/** The asking run's label (a subagent), when not the root run. */
 	label?: string;
 }
@@ -83,6 +87,7 @@ export function approverInput(ctx: ApprovalContext, toolName: string, args: unkn
 		`<recent>\n${escapeBlock(recent)}\n</recent>`,
 		`<workspace>\n${escapeBlock(ctx.workspace)}\n</workspace>`,
 		...(ctx.project ? [`<project>\n${escapeBlock(ctx.project)}\n</project>`] : []),
+		...(ctx.outputs ? [`<outputs>\n${escapeBlock(ctx.outputs)}\n</outputs>`] : []),
 		`<action>\n${escapeBlock(action)}${ctx.label ? `\nasked by: ${escapeBlock(ctx.label)}` : ""}${ctx.task === undefined ? "" : `\nsubagent task (written by the agent, not the user): ${escapeBlock(cap(ctx.task, TASK_CHARS))}`}\n</action>`,
 	].join("\n");
 }

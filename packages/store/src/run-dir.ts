@@ -35,6 +35,8 @@ export interface RunJson {
 	costUnknown: boolean;
 	/** Approver spend of the run and its subagents, for audit only: not in `costUsd` and not charged to any budget. */
 	approvalCostUsd?: number;
+	/** Plan credits billed for the run and its subagents by providers that bill in credits (Kiro); absent when none were. */
+	credits?: number;
 	tokensIn: number;
 	tokensOut: number;
 	output: string;

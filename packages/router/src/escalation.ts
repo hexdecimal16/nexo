@@ -170,7 +170,7 @@ export function endOfRunSignals(policy: RouterPolicy, evidence: EndOfRunEvidence
 	return out;
 }
 
-export type EscalationBlock = "skill_disabled" | "model_not_allowed" | "same_model" | "user_model" | "max_escalations" | "budget_cutoff" | "budget_headroom";
+export type EscalationBlock = "skill_disabled" | "model_not_allowed" | "same_model" | "user_model" | "max_escalations" | "budget_cutoff" | "budget_headroom" | "decider";
 
 /** S2 requests at the run's current context size that the remaining run budget must cover for an escalation to apply. */
 export const MIN_AFFORDABLE_S2_CALLS = 2;
@@ -183,6 +183,7 @@ export const ESCALATION_BLOCK_REASONS: Record<EscalationBlock, string> = {
 	user_model: "the user chose the model",
 	max_escalations: "router.maxEscalations reached",
 	budget_cutoff: "budgets.escalationCutoff reached",
+	decider: "the decision model judged that a stronger model would hit the same failures",
 	budget_headroom: `the remaining run budget cannot cover ${MIN_AFFORDABLE_S2_CALLS} S2 requests at the current context size`,
 };
 

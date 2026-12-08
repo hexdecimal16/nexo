@@ -11,6 +11,7 @@ import {
 	type ResolvedModel,
 } from "@nexo/router";
 import type { McpHub } from "@nexo/mcp";
+import { renderTrajectory } from "@nexo/scorers";
 import { formatSkillIndex, type SkillCatalog } from "@nexo/skills";
 import {
 	type Db,
@@ -36,18 +37,25 @@ import { type ErrorPayload, type Logger, NexoError, type Redactor, toErrorPayloa
 import { type ChangeTracker, createChangeTracker, createPolicy, FileLeases, type Prompter, type SessionRule, type ToolPolicy } from "@nexo/tools";
 import { createApprovalClassifier } from "../approval/classifier.ts";
 import type { NexoConfig } from "../config/schema.ts";
+import { createDecider } from "../decision/decider.ts";
+import { TOOL_CAP_CHOICES, TOOL_CAP_QUESTION, TOOL_CAP_RULES, toolCapEvidence } from "../decision/rules.ts";
 import { type BudgetLimit, budgetExhaustedError, checkAdmission, recordSpend, runBudgetLimit } from "../cost/admission.ts";
 import { RunBudget } from "../cost/budget.ts";
 import { estimateCallCostUsd } from "../cost/pricing.ts";
+import { answerPathProblems, answerPathsPrompt } from "./answer-paths.ts";
 import { type ApprovalClassify, ApprovalGate } from "./approval-gate.ts";
 import { compactionCall } from "./compaction-call.ts";
 import { ContextShaper } from "./context-shaper.ts";
 import {
 	classifyProviderError,
 	contextOverflowError,
+	AUTH_RETRIES,
 	FORMAT_RETRIES,
+	isAuthFailure,
 	isFormatFailure,
 	isRetryableProviderMessage,
+	isStallFailure,
+	STALL_RETRIES,
 	providerRetryDelayMs,
 	withinRetryLimits,
 } from "./errors.ts";
@@ -56,6 +64,7 @@ import { LoopGuard } from "./loop-guard.ts";
 import { assistantText, estimatePromptChars, lastAssistant } from "./messages.ts";
 import { renderSystemPrompt } from "./prompts.ts";
 import { loadProjectInstructions } from "../session/project-instructions.ts";
+import { renderForSummary } from "../session/transcript.ts";
 import { gitProjectRoot, projectScope } from "../session/project-root.ts";
 import { environmentBlock } from "./environment.ts";
 import { AGY_P_PROVIDER, AGY_P_REUSE_META } from "../providers/agy-p.ts";
@@ -119,7 +128,7 @@ export type EngineEvent =
 	| { type: "steer_injected"; runId: string; depth: number; text: string }
 	| { type: "tool_start"; runId: string; depth: number; toolName: string; toolCallId: string; args: unknown }
 	| { type: "tool_end"; runId: string; depth: number; toolName: string; toolCallId: string; isError: boolean; durationMs: number; preview: string; output: string }
-	| { type: "llm_end"; runId: string; depth: number; costUsd: number; costUnknown: boolean; tokensIn: number; tokensOut: number }
+	| { type: "llm_end"; runId: string; depth: number; costUsd: number; costUnknown: boolean; tokensIn: number; tokensOut: number; /** Plan credits billed for the call (Kiro). */ credits?: number }
 	| { type: "compaction_start"; runId: string; depth: number }
 	| { type: "compaction_end"; runId: string; depth: number; ok: boolean; costUsd: number }
 	| {
@@ -161,6 +170,8 @@ export type EngineEvent =
 	  }
 	| { type: "approval"; runId: string; depth: number; toolCallId: string; toolName: string; reason: string }
 	/** The loop guard blocked a tool call: `repeat` for identical consecutive calls, `max_tool_calls` when the run passed its cap (the agent gets one reply to report; another tool call ends the run with LOOP_LIMIT). */
+	/** The run reached its tool-call cap and was given more calls: by the user, or by the decision model (`models.decider`). */
+	| { type: "loop_extended"; runId: string; depth: number; by: "user" | "decider"; calls: number; limit: number; reason: string }
 	| { type: "loop_guard"; runId: string; depth: number; toolCallId: string; toolName: string; kind: "repeat" | "max_tool_calls"; count: number; limit: number }
 	/** A request neared the context window, so old tool outputs were replaced by a stub for it (no model call; the saved transcript keeps them). */
 	| { type: "context_trim"; runId: string; depth: number; cleared: number; tokensBefore: number; tokensAfter: number }
@@ -204,6 +215,12 @@ export interface RunRequest {
 	workspace?: string;
 	/** Directory nexo was started in: its AGENTS.md / CLAUDE.md go into the prompt and its repo keys the project memory scope. */
 	projectDir?: string;
+	/**
+	 * Where the run's final files for the user go (a session's outputs directory, the same on every turn). The agent is
+	 * told to put them there, may write there, and an answer that names files in the per-turn workspace is sent back.
+	 * Ignored for subagents.
+	 */
+	outputsDir?: string;
 	budgetUsd?: number;
 	/** Conversation so far, seeded into the agent before the instruction. System messages are dropped. */
 	history?: Message[];
@@ -250,6 +267,8 @@ export interface RunResult {
 	costUnknown: boolean;
 	/** Approver spend of this run and its subagents: recorded for audit, never part of `costUsd` or any budget. */
 	approvalCostUsd?: number;
+	/** Plan credits billed for the run and its subagents by providers that bill in credits (Kiro); absent when none were. */
+	credits?: number;
 	error?: ErrorPayload;
 	/** The run's new messages in order: the instruction, assistant messages and tool results. Empty when no run started. */
 	messages: Message[];
@@ -337,7 +356,7 @@ export interface RunToolContext {
 	toolSpanId: (toolCallId: string) => string | null;
 	recordTaskGraph: (record: TaskGraphRecord) => void;
 	/** `approvalUsd` is the child's approver spend, reported apart from its budgeted cost. */
-	addChildCost: (usd: number, unknown: boolean, approvalUsd?: number) => void;
+	addChildCost: (usd: number, unknown: boolean, approvalUsd?: number, credits?: number) => void;
 	sessionId: string | null;
 	approvals: RunApprovals;
 }
@@ -493,6 +512,8 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 	const budgetError = () => budgetExhaustedError(budget, input.budgetLimit ?? "run", sessionId !== null && !parent);
 	const taskGraphs: TaskGraphRecord[] = [];
 	const workspace = sharedWorkspace ?? runDir.workspaceDir;
+	/** A root run's outputs directory; a run that edits a shared workspace in place needs none. */
+	const outputsDir = !parent && !sharedWorkspace && request.outputsDir ? request.outputsDir : null;
 	let changeTracker: ChangeTracker | null = parent?.changeTracker ?? null;
 	let artifactSetId: string | null = null;
 	let workspaceFrom: { runId: string; bytes: number } | null = null;
@@ -528,6 +549,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			costUsd: cost.totalUsd,
 			costUnknown: cost.costUnknown,
 			approvalCostUsd: cost.approvalUsd,
+			...(cost.credits > 0 ? { credits: cost.credits } : {}),
 			tokensIn: cost.tokensIn,
 			tokensOut: cost.tokensOut,
 			output,
@@ -642,7 +664,12 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 
 		// The run parts. Several are wired to each other through closures that run only once the agent exists (it is
 		// created last), so the order below is the order of construction, not of use.
+		// The decision model, when configured: asked before the fixed rules for escalation and the tool cap apply. Its calls
+		// are audited like the approver's, outside the run's budget and cost.
+		const decide = createDecider({ env, recorder, charge: (callModel, msg) => cost.chargeApproval(callModel, msg) });
 		const esc = new Escalation({
+			decide,
+			instruction: request.instruction,
 			env,
 			recorder,
 			rootSpan,
@@ -698,6 +725,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			leases,
 			changeTracker,
 			sessionId,
+			...(outputsDir ? { outputsDir } : {}),
 			exploreOnly: request.exploreOnly === true,
 			toolCtx: {
 				env,
@@ -712,7 +740,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 				recorder,
 				toolSpanId: (id) => runTrace.toolSpanId(id),
 				recordTaskGraph: (record) => taskGraphs.push(record),
-				addChildCost: (usd, unknown, approvalUsd = 0) => cost.addChild(usd, unknown, approvalUsd),
+				addChildCost: (usd, unknown, approvalUsd = 0, credits = 0) => cost.addChild(usd, unknown, approvalUsd, credits),
 				sessionId,
 				approvals,
 			},
@@ -750,7 +778,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			workspace,
 			wikisDir: deps.paths.homeRoot,
 			skillIndex: formatSkillIndex(deps.skills),
-			environment: environmentBlock({ ...(request.projectDir ? { projectDir: request.projectDir } : {}), now: new Date(), workspaceShared: sharedWorkspace !== null, ...(process.env.SHELL ? { shell: process.env.SHELL } : {}) }),
+			environment: environmentBlock({ ...(request.projectDir ? { projectDir: request.projectDir } : {}), ...(outputsDir ? { outputsDir } : {}), now: new Date(), workspaceShared: sharedWorkspace !== null, ...(process.env.SHELL ? { shell: process.env.SHELL } : {}) }),
 			...(request.projectDir ? { projectInstructions: loadProjectInstructions(request.projectDir, config.instructions).block } : {}),
 			activeSkill: runSkill
 				? { name: runSkill.name, body: startPlaybookSection ? `${runSkill.body}\n\n${startPlaybookSection}` : runSkill.body }
@@ -780,6 +808,9 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			);
 		}
 
+		// What the judge reads as background: the session's earlier turns as the user and the agent wrote them (no tool traffic).
+		const conversation = depth === 0 && history.length > 0 ? renderForSummary("", spokenOnly(history), JUDGE_CONVERSATION_CHARS) : "";
+
 		// The approver treats the git repository the session was launched in like the workspace (git can revert changes there).
 		const approverProject = approvals.auto && request.projectDir ? gitProjectRoot(request.projectDir) : null;
 		const classify: ApprovalClassify | null = approvals.auto
@@ -796,6 +827,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 						...(depth > 0 ? { task: request.instruction } : {}),
 						recent: (agent?.state.messages ?? []).filter((m) => m.role !== "system") as Message[],
 						...(approverProject ? { project: approverProject } : {}),
+						...(outputsDir ? { outputs: outputsDir } : {}),
 						workspace,
 						...(depth > 0 ? { label: `subagent ${runId.slice(-6)}` } : {}),
 					}),
@@ -809,6 +841,79 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			onAutoApproved: ({ toolCallId, toolName, reason }) => emit({ type: "approval", runId, depth, toolCallId, toolName, reason: deps.redact(reason) }),
 		});
 		const loopGuard = new LoopGuard(config.loop);
+		/**
+		 * The run is at its tool-call cap and may still be extended: the user decides in an interactive session, the
+		 * decision model otherwise (and in auto mode, where the user asked not to be prompted). With neither, the run
+		 * stops, as it does when the answer is to stop or none comes.
+		 */
+		const decideCap = async (signal?: AbortSignal): Promise<void> => {
+			const calls = loopGuard.callCount;
+			const { prompter } = deps;
+			let extend = false;
+			let by: "user" | "decider" = "user";
+			let reason = "";
+			if (depth === 0 && prompter.interactive && prompter.ask && !(approvals.auto && decide)) {
+				const answer = await prompter.ask(
+					{
+						questions: [
+							{
+								header: "Tool-call cap",
+								question: `This run has made ${calls} tool calls, its cap (loop.maxToolCalls). Let it continue?`,
+								options: [
+									{ label: CAP_CONTINUE, description: `Allow ${config.loop.extendBy} more tool calls` },
+									{ label: "Stop and report", description: "The agent cleans up after itself and reports what is done and what remains" },
+								],
+							},
+						],
+					},
+					signal,
+				);
+				extend = answer?.answers[0]?.selected.includes(CAP_CONTINUE) ?? false;
+				reason = extend ? "the user chose to continue" : "";
+			} else if (decide) {
+				by = "decider";
+				const decision = await decide(
+					{
+						name: "tool_cap",
+						rules: TOOL_CAP_RULES,
+						question: TOOL_CAP_QUESTION,
+						evidence: toolCapEvidence({
+							instruction: request.instruction,
+							calls,
+							extensions: loopGuard.extensions,
+							extendBy: config.loop.extendBy,
+							recentSteps: renderTrajectory(summarizeSpans(listSpans(db, runId)).slice(-CAP_RECENT_STEPS)),
+						}),
+						choices: TOOL_CAP_CHOICES,
+						fallback: "stop",
+						parentSpanId: rootSpan,
+					},
+					signal,
+				);
+				extend = decision.choice === "extend";
+				reason = decision.reason;
+			}
+			if (signal?.aborted || !extend) {
+				loopGuard.stop();
+				return;
+			}
+			const limit = loopGuard.extend();
+			logger.info("tool-call cap extended", { by, calls, limit, reason });
+			emit({ type: "loop_extended", runId, depth, by, calls, limit, reason: deps.redact(reason) });
+		};
+		/** One decision per cap, shared by the calls of a parallel batch that reach it together. */
+		let capPending: Promise<void> | null = null;
+		const settleCap = (signal?: AbortSignal): Promise<void> => {
+			capPending ??= decideCap(signal)
+				.catch((caught: unknown) => {
+					logger.warn("tool-call cap decision failed; stopping at the cap", { error: caught });
+					loopGuard.stop();
+				})
+				.finally(() => {
+					capPending = null;
+				});
+			return capPending;
+		};
 		const shaper = new ContextShaper({
 			estimateTokens: (messages) => Math.ceil(requestChars(messages, tools) / 4),
 			compactAt: config.session.compactAt,
@@ -836,6 +941,8 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 					budgetExceeded = true;
 					runAgent.abort();
 				}
+				// A tool-failure escalation waiting for the decision model is settled here, so this request already uses its verdict.
+				await esc.settle(input.signal);
 				return esc.requestOverride(requestModel);
 			},
 			transformContext: async (messages) => shaper.shape(messages),
@@ -848,6 +955,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 					budgetExceeded = true;
 					return { block: true, reason: "BUDGET_EXCEEDED: the run budget is exhausted", terminate: true };
 				}
+				if (loopGuard.atCap && loopGuard.canExtend) await settleCap(signal);
 				const loop = loopGuard.check(toolCall.name, args, runTrace.completedCalls);
 				if (loop) {
 					if (loop.event) emit({ type: "loop_guard", runId, depth, toolCallId: toolCall.id, toolName: toolCall.name, ...loop.event });
@@ -874,6 +982,10 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			let attempt = 0;
 			let waitedMs = 0;
 			let formatFailures = 0;
+			let authFailures = 0;
+			let stalls = 0;
+			/** When the current streak's first failure was seen: the retry window counts from here, call time included. */
+			let streakStartMs = 0;
 			let succeededCalls = runTrace.completedCalls;
 			for (;;) {
 				const last = lastAssistant(runAgent.state.messages);
@@ -882,14 +994,21 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 					attempt = 0;
 					waitedMs = 0;
 					formatFailures = 0;
+					authFailures = 0;
+					stalls = 0;
 					succeededCalls = runTrace.completedCalls;
 				}
+				if (attempt === 0) streakStartMs = now().getTime();
 				if (isFormatFailure(last) && ++formatFailures > FORMAT_RETRIES) break;
+				if (isAuthFailure(last) && ++authFailures > AUTH_RETRIES) break;
+				if (isStallFailure(last) && ++stalls > STALL_RETRIES) break;
 				attempt++;
 				const providerCfg = config.providers[esc.active.model.provider] ?? {};
 				if (input.signal?.aborted || budgetExceeded) break;
 				const delay = providerRetryDelayMs(attempt, last.errorMessage ?? "", providerCfg);
-				if (!withinRetryLimits(attempt, waitedMs + delay, providerCfg)) break;
+				// The window is wall time since the streak began: a call that stalls for minutes before failing spends it too.
+				const elapsedMs = Math.max(waitedMs, now().getTime() - streakStartMs);
+				if (!withinRetryLimits(attempt, elapsedMs + delay, providerCfg)) break;
 				waitedMs += delay;
 				logger.warn("retrying provider error", { attempt, delay_ms: Math.round(delay), error_message: last.errorMessage });
 				await env.sleep(delay, input.signal);
@@ -906,7 +1025,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 				status = "failed";
 				error = new NexoError({
 					code: "LOOP_LIMIT",
-					message: `The run passed loop.maxToolCalls (${config.loop.maxToolCalls}) and kept calling tools after it was asked to report`,
+					message: `The run passed loop.maxToolCalls (${loopGuard.limit}) and kept calling tools after it was asked to report`,
 					hint: "Raise loop.maxToolCalls (0 turns the cap off) or split the task into smaller ones",
 				}).toPayload();
 			} else if (input.signal?.aborted || last?.stopReason === "aborted") {
@@ -925,6 +1044,28 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			status = "aborted";
 		} else {
 			await drive(request.instruction, request.images);
+			// An answer that points the user at files they cannot rely on (a provider's temp folder, this turn's scratch
+			// workspace, a path that is not there) goes back to the agent once, to put them where they belong.
+			if (status === "succeeded" && depth === 0 && !input.signal?.aborted) {
+				const problems = answerPathProblems(output, {
+					nexoHome: deps.paths.home,
+					...(outputsDir ? { outputsDir, scratchWorkspace: runDir.workspaceDir } : {}),
+					...(request.projectDir ? { projectDir: request.projectDir } : {}),
+				});
+				if (problems.length > 0) {
+					logger.info("the answer names files the user cannot rely on; asking the agent to move them", { problems });
+					const before: { output: string; status: RunStatus; error: ErrorPayload | null } = { output, status, error };
+					await drive(answerPathsPrompt(problems, outputsDir ?? undefined));
+					// The correction is best effort: when it fails, the answer that was already given stands.
+					if ((status as RunStatus) !== "succeeded" && !input.signal?.aborted) {
+						logger.warn("the file-location correction failed; keeping the previous answer", { status, error });
+						output = before.output;
+						status = before.status;
+						error = before.error;
+						budgetExceeded = false;
+					}
+				}
+			}
 			// Scoring (spec §7.1 step 5): each failing round may start one S2 continuation, up to router.maxEscalations.
 			const selfCheckOn = policy.triggers.self_check.enabled;
 			if (status === "succeeded" && (plan.specs.length > 0 || plan.specError !== null || selfCheckOn)) {
@@ -945,6 +1086,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 					const scoreInput = {
 						runId,
 						instruction: scoredInstruction(request.instruction, steering.injected),
+						...(conversation ? { conversation } : {}),
 						finalOutput: output,
 						runDir: runDir.root,
 						workspace,
@@ -1071,6 +1213,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 		costUsd: totalCost,
 		costUnknown: cost.costUnknown,
 		approvalCostUsd: cost.approvalUsd,
+		...(cost.credits > 0 ? { credits: cost.credits } : {}),
 		...(safeError ? { error: safeError } : {}),
 		messages,
 		model: modelInfo(final.model, final.resolved),
@@ -1079,6 +1222,27 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 		...(continuationFailure ? { continuationError: continuationFailure } : {}),
 	};
 }
+
+/** Earlier conversation rendered for the judge; the oldest lines are dropped first. */
+const JUDGE_CONVERSATION_CHARS = 8000;
+
+/** The user's messages and the assistant's text, without tool calls and tool results. */
+function spokenOnly(messages: readonly Message[]): Message[] {
+	const spoken: Message[] = [];
+	for (const m of messages) {
+		if (m.role === "user") spoken.push(m);
+		else if (m.role === "assistant") {
+			const text = m.content.filter((b) => b.type === "text" && b.text.trim());
+			if (text.length > 0) spoken.push({ ...m, content: text });
+		}
+	}
+	return spoken;
+}
+
+/** The option label that extends a run at its tool-call cap. */
+const CAP_CONTINUE = "Continue";
+/** Trajectory steps the decision model sees when a run reaches its tool-call cap. */
+const CAP_RECENT_STEPS = 40;
 
 function modelInfo(model: Model<Api>, resolved: ResolvedModel): RunModelInfo {
 	return { provider: model.provider, id: model.id, effort: resolved.effort, contextWindow: model.contextWindow, role: resolved.role ?? null };

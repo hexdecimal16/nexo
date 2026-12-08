@@ -58,7 +58,7 @@ interface FakeOptions {
 
 const DEFAULT_THOUGHT_LEVELS: Record<string, { current: string; values: string[] }> = {
 	"gemini-4-neon": { current: "high", values: ["low", "medium", "high", "xhigh"] },
-	"gemini-3.8-flash": { current: "high", values: ["low", "medium", "high"] },
+	"gemini-4-carbon": { current: "high", values: ["low", "medium", "high"] },
 	"claude-sonnet-5-5": { current: "high", values: ["low", "medium", "high"] },
 };
 
@@ -214,9 +214,9 @@ describe("agy-p provider", () => {
 			input: ["text", "image"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		});
-		expect(models.getModel(AGY_P_PROVIDER, "gemini-3.8-flash")).toMatchObject({ provider: "agy-p", reasoning: true });
+		expect(models.getModel(AGY_P_PROVIDER, "gemini-4-carbon")).toMatchObject({ provider: "agy-p", reasoning: true });
 		expect(models.getModel(AGY_P_PROVIDER, "claude-sonnet-5-5")).toMatchObject({ provider: "agy-p", contextWindow: 200_000, reasoning: true });
-		expect(models.getModel(AGY_P_PROVIDER, "gpt-oss-120b-medium")).toMatchObject({ provider: "agy-p", reasoning: false });
+		expect(models.getModel(AGY_P_PROVIDER, "gemini-pro-orchestrator")).toMatchObject({ provider: "agy-p", reasoning: false });
 
 		const home = mkdtempSync(join(tmpdir(), "nexo-agy-settings-"));
 		tempDirs.push(home);
@@ -240,7 +240,7 @@ describe("agy-p provider", () => {
 			},
 		);
 		const models = modelsWith(fake.run);
-		const model = models.getModel(AGY_P_PROVIDER, "gemini-3.8-flash")!;
+		const model = models.getModel(AGY_P_PROVIDER, "gemini-4-carbon")!;
 		const s = models.streamSimple(model, { systemPrompt: "Be terse.", messages: [{ role: "user", content: "hi", timestamp: 1 }] }, { reasoning: "minimal" });
 		const deltas: string[] = [];
 		for await (const e of s) if (e.type === "text_delta") deltas.push(e.delta);
@@ -265,7 +265,7 @@ describe("agy-p provider", () => {
 		expect(fake.agents[0]).toContain("tools: []");
 		expect(fake.sessions[0]!.systemPrompt).toBe("Be terse.");
 		expect(fake.configSets).toEqual([
-			{ sessionId: "s1", configId: "model", value: "gemini-3.8-flash" },
+			{ sessionId: "s1", configId: "model", value: "gemini-4-carbon" },
 			{ sessionId: "s1", configId: "thought_level", value: "low" },
 		]);
 		expect(fake.prompts[0]).toBe("hi");
@@ -276,16 +276,16 @@ describe("agy-p provider", () => {
 		const fake = fakeAcp({}, { updates: [chunk("ok")] }, { updates: [chunk("ok")] }, { updates: [chunk("ok")] });
 		const models = modelsWith(fake.run);
 
-		await models.completeSimple(models.getModel(AGY_P_PROVIDER, "gemini-3.8-flash")!, plain(), { reasoning: "xhigh" });
+		await models.completeSimple(models.getModel(AGY_P_PROVIDER, "gemini-4-carbon")!, plain(), { reasoning: "xhigh" });
 		await models.completeSimple(models.getModel(AGY_P_PROVIDER, "gemini-4-neon")!, plain(), { reasoning: "xhigh" });
-		await models.completeSimple(models.getModel(AGY_P_PROVIDER, "gpt-oss-120b-medium")!, plain(), { reasoning: "low" });
+		await models.completeSimple(models.getModel(AGY_P_PROVIDER, "gemini-pro-orchestrator")!, plain(), { reasoning: "low" });
 
 		expect(fake.spawns).toHaveLength(1);
 		expect(fake.configSets).toEqual([
-			{ sessionId: "s1", configId: "model", value: "gemini-3.8-flash" },
+			{ sessionId: "s1", configId: "model", value: "gemini-4-carbon" },
 			{ sessionId: "s2", configId: "model", value: "gemini-4-neon" },
 			{ sessionId: "s2", configId: "thought_level", value: "xhigh" },
-			{ sessionId: "s3", configId: "model", value: "gpt-oss-120b-medium" },
+			{ sessionId: "s3", configId: "model", value: "gemini-pro-orchestrator" },
 		]);
 	});
 
@@ -409,7 +409,7 @@ describe("agy-p provider", () => {
 			},
 		);
 		const models = modelsWith(fake.run);
-		const msg = await models.completeSimple(models.getModel(AGY_P_PROVIDER, "gemini-3.8-flash")!, toolContext());
+		const msg = await models.completeSimple(models.getModel(AGY_P_PROVIDER, "gemini-4-carbon")!, toolContext());
 
 		expect(fake.cancels).toEqual(["s1"]);
 		expect(msg.stopReason).toBe("toolUse");
@@ -435,7 +435,7 @@ describe("agy-p provider", () => {
 				],
 			},
 		);
-		const m1 = await modelsWith(unknownMcp.run).completeSimple(modelsWith(unknownMcp.run).getModel(AGY_P_PROVIDER, "gemini-3.8-flash")!, toolContext());
+		const m1 = await modelsWith(unknownMcp.run).completeSimple(modelsWith(unknownMcp.run).getModel(AGY_P_PROVIDER, "gemini-4-carbon")!, toolContext());
 		expect(m1.stopReason).toBe("error");
 		expect(m1.errorMessage).toContain('native tool call "MCP Tool get_logs"');
 
@@ -455,7 +455,7 @@ describe("agy-p provider", () => {
 				],
 			},
 		);
-		const m2 = await modelsWith(mixed.run).completeSimple(modelsWith(mixed.run).getModel(AGY_P_PROVIDER, "gemini-3.8-flash")!, toolContext());
+		const m2 = await modelsWith(mixed.run).completeSimple(modelsWith(mixed.run).getModel(AGY_P_PROVIDER, "gemini-4-carbon")!, toolContext());
 		expect(m2.stopReason).toBe("error");
 		expect(m2.errorMessage).toContain('native tool call "manage_task"');
 
@@ -474,7 +474,7 @@ describe("agy-p provider", () => {
 				],
 			},
 		);
-		const m3 = await modelsWith(noTools.run).completeSimple(modelsWith(noTools.run).getModel(AGY_P_PROVIDER, "gemini-3.8-flash")!, plain());
+		const m3 = await modelsWith(noTools.run).completeSimple(modelsWith(noTools.run).getModel(AGY_P_PROVIDER, "gemini-4-carbon")!, plain());
 		expect(m3.stopReason).toBe("error");
 		expect(m3.errorMessage).toContain('native tool call "MCP Tool read"');
 
@@ -746,11 +746,14 @@ describe("agy-p session reuse", () => {
 		expect(fake.sessions[1]!.systemPrompt).toContain("# Conversation so far");
 	});
 
-	it("does not keep a session after a correction, near agy's context limit, on a turn without tools, or with reuse off", async () => {
-		const corrected = setup({ updates: [chunk("Sure, reading it.")] }, { updates: [reply("Reading.", READ)] });
-		await corrected.models.completeSimple(corrected.model, toolContext(), on);
+	it("keeps a session after a format correction; not near agy's context limit, on a turn without tools, or with reuse off", async () => {
+		const corrected = setup({ updates: [chunk("Sure, reading it.")] }, { updates: [reply("Reading.", READ)] }, { updates: [reply("Done.")] });
+		const fixed = await corrected.models.completeSimple(corrected.model, toolContext(), on);
 		expect(corrected.fake.prompts[1]).toContain("not a single valid JSON object");
-		expect(corrected.fake.closes).toEqual(["s1"]);
+		expect(corrected.fake.closes).toEqual([]);
+		await corrected.models.completeSimple(corrected.model, withResult(toolContext(), fixed, "(empty file)"), on);
+		expect(corrected.fake.sessions).toHaveLength(1);
+		expect(corrected.fake.prompts[2]).not.toContain("open a.ts");
 
 		const full = setup({ updates: [{ sessionUpdate: "usage_update", used: 600_000, size: 1_048_576 }, reply("Reading.", READ)] });
 		await full.models.completeSimple(full.model, toolContext(), on);
@@ -933,17 +936,14 @@ describe("mirrorGeminiDir", () => {
 });
 
 describe("agy-p effort levels", () => {
-	// thought_level options `agy acp` reports per model (checked against agy 2026-11-21).
+	// thought_level options `agy acp` reports per model (checked against agy 1.5.25, 2026-12-07).
 	const LIVE: Record<string, string[] | null> = {
 		"gemini-4-neon": ["low", "medium", "high", "xhigh"],
 		"gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
 		"gemini-4-carbon": ["low", "medium", "high"],
-		"gemini-4-argon": ["low", "medium", "high"],
-		"gemini-3.8-flash": ["low", "medium", "high"],
 		"claude-opus-5-5": ["low", "medium", "high"],
 		"claude-sonnet-5-5": ["low", "medium", "high"],
 		"gemini-pro-orchestrator": null,
-		"gpt-oss-120b-medium": null,
 	};
 	const EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
@@ -959,8 +959,8 @@ describe("agy-p effort levels", () => {
 		const fourLevels = ["low", "low", "low", "medium", "high", "xhigh", "xhigh"];
 		const threeLevels = ["low", "low", "low", "medium", "high", "high", "high"];
 		for (const id of ["gemini-4-neon", "gemini-4-hydrogen"]) expect(sent(id), id).toEqual(fourLevels);
-		for (const id of ["gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash", "claude-opus-5-5", "claude-sonnet-5-5"]) expect(sent(id), id).toEqual(threeLevels);
-		for (const id of ["gemini-pro-orchestrator", "gpt-oss-120b-medium"]) expect(sent(id), id).toEqual(EFFORTS.map(() => "-"));
+		for (const id of ["gemini-4-carbon", "claude-opus-5-5", "claude-sonnet-5-5"]) expect(sent(id), id).toEqual(threeLevels);
+		for (const id of ["gemini-pro-orchestrator", "gemini-pro-orchestrator-neon"]) expect(sent(id), id).toEqual(EFFORTS.map(() => "-"));
 	});
 });
 
@@ -972,7 +972,7 @@ describe("resolveThoughtLevel & parseAgyReply", () => {
 		expect(resolveThoughtLevel("medium", opts)).toBeUndefined();
 		expect(resolveThoughtLevel("xhigh", opts)).toBe("high");
 		expect(resolveThoughtLevel("max", opts)).toBe("high");
-		expect(resolveThoughtLevel("low", [{ id: "model", currentValue: "gpt-oss-120b-medium" }])).toBeUndefined();
+		expect(resolveThoughtLevel("low", [{ id: "model", currentValue: "gemini-pro-orchestrator" }])).toBeUndefined();
 		expect(resolveThoughtLevel("low", [{ id: "thought_level", options: [] }])).toBeUndefined();
 		expect(resolveThoughtLevel("low", undefined)).toBe("low");
 	});

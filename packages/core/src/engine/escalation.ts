@@ -15,6 +15,8 @@ import {
 import type { Skill } from "@nexo/skills";
 import type { Logger } from "@nexo/telemetry";
 import type { RunBudget } from "../cost/budget.ts";
+import type { Decide } from "../decision/decider.ts";
+import { ESCALATE_CHOICES, ESCALATE_QUESTION, ESCALATE_RULES, escalateEvidence, type ToolFailure } from "../decision/rules.ts";
 import { contentText } from "./messages.ts";
 import type { Recorder } from "./recorder.ts";
 import type { EngineEnv, EngineEvent } from "./run.ts";
@@ -43,7 +45,15 @@ export interface EscalationDeps {
 	/** Estimated cost of one S2 request at the run's current context size; 0 when S2 is unpriced. */
 	s2RequestUsd: () => number;
 	emit: (event: EngineEvent) => void;
+	/** `models.decider`, when configured: asked before a tool-failure escalation applies (see `settle`). */
+	decide?: Decide | null;
+	/** The run's instruction, shown to the decider. */
+	instruction?: string;
 }
+
+/** Failed tool calls kept as evidence for the decider. */
+const RECENT_FAILURES = 6;
+const FAILURE_ARGS_CHARS = 400;
 
 /**
  * System 1 -> System 2 escalation of one run (spec §7.2): watches the mid-run triggers, decides whether an escalation
@@ -56,6 +66,12 @@ export class Escalation {
 	private readonly blockedOnce = new Set<string>();
 	private current: ActiveModel;
 	private applied = 0;
+	/** The latest failed tool calls, oldest first. */
+	private readonly failures: ToolFailure[] = [];
+	/** Arguments of the tool calls in flight, by call id: the decider sees what a failed call tried. */
+	private readonly callArgs = new Map<string, string>();
+	/** A tool-failure trigger waiting for the decider's verdict; settled before the next model request. */
+	private pending: EscalationSignal | null = null;
 	/** Every model that generated part of the run (S1, and S2 after an escalation), for the judge's same-family check. */
 	private readonly used = new Map<string, { provider: string; id: string }>();
 
@@ -121,13 +137,16 @@ export class Escalation {
 	 * Applies or records one escalation and returns its span when it took effect, else null. An applied end-of-run
 	 * escalation's span is left open for the caller, which finishes it once the continuation has run.
 	 */
-	escalate(signal: EscalationSignal, phase: "mid_run" | "end_of_run"): string | null {
+	escalate(signal: EscalationSignal, phase: "mid_run" | "end_of_run", veto?: string): string | null {
 		const { recorder, rootSpan, runId, depth, logger, start, target, emit } = this.deps;
 		const { redact } = this.deps.env.deps;
 		if (phase === "mid_run" && this.current.resolved.role === "s2") return null;
 		const from = `${this.current.model.provider}/${this.current.model.id}`;
-		const blockedBy = this.block(signal.trigger);
-		if (blockedBy) {
+		// A decider veto is recorded every time: each one is its own judgement of different failures.
+		const blockedBy: EscalationBlock | null = veto !== undefined ? "decider" : this.block(signal.trigger);
+		if (veto !== undefined) {
+			// nothing to switch
+		} else if (blockedBy) {
 			const key = `${signal.trigger}:${blockedBy}`;
 			if (this.blockedOnce.has(key)) return null;
 			this.blockedOnce.add(key);
@@ -157,7 +176,7 @@ export class Escalation {
 				phase,
 				applied: blockedBy === null,
 				blockedBy,
-				blockedReason: blockedBy ? ESCALATION_BLOCK_REASONS[blockedBy] : null,
+				blockedReason: blockedBy ? (veto ?? ESCALATION_BLOCK_REASONS[blockedBy]) : null,
 				from,
 				to,
 			},
@@ -179,7 +198,7 @@ export class Escalation {
 			trigger: signal.trigger,
 			reason: signal.reason,
 			blocked_by: blockedBy,
-			...(blockedBy ? { blocked_reason: ESCALATION_BLOCK_REASONS[blockedBy] } : {}),
+			...(blockedBy ? { blocked_reason: veto ?? ESCALATION_BLOCK_REASONS[blockedBy] } : {}),
 		});
 		return blockedBy === null ? span : null;
 	}
@@ -192,9 +211,20 @@ export class Escalation {
 
 	/** The mid-run triggers pi's events feed: consecutive tool errors and stagnant turns. */
 	onAgentEvent(event: AgentEvent): void {
-		if (event.type === "tool_execution_end") {
+		if (event.type === "tool_execution_start") {
+			this.callArgs.set(event.toolCallId, JSON.stringify(event.args ?? null).slice(0, FAILURE_ARGS_CHARS));
+		} else if (event.type === "tool_execution_end") {
+			const args = this.callArgs.get(event.toolCallId) ?? "";
+			this.callArgs.delete(event.toolCallId);
+			if (event.isError) {
+				this.failures.push({ tool: event.toolName, args, error: resultText(event.result) });
+				if (this.failures.length > RECENT_FAILURES) this.failures.shift();
+			}
 			const failures = this.monitor.toolResult(event.isError);
-			if (failures) this.escalate(failures, "mid_run");
+			if (!failures) return;
+			// With a decider, an escalation that could apply waits for its verdict (`settle`, before the next request).
+			if (this.deps.decide && this.current.resolved.role !== "s2" && this.block(failures.trigger) === null) this.pending = failures;
+			else this.escalate(failures, "mid_run");
 		} else if (event.type === "turn_end") {
 			const calls = event.message.role === "assistant" ? (event.message as AssistantMessage).content : [];
 			const argsOf = (id: string) => {
@@ -206,6 +236,42 @@ export class Escalation {
 		}
 	}
 
+	/**
+	 * Settles a tool-failure trigger that waits for the decider: asks whether a stronger model would do better, and
+	 * escalates or records the veto. The fixed rule (escalate) applies when the decider gives no answer. Called before
+	 * each model request; does nothing when nothing waits.
+	 */
+	async settle(signal?: AbortSignal): Promise<void> {
+		const pending = this.pending;
+		const { decide, rootSpan, target } = this.deps;
+		if (!pending) return;
+		this.pending = null;
+		if (!decide || this.current.resolved.role === "s2" || this.block(pending.trigger) !== null) {
+			this.escalate(pending, "mid_run");
+			return;
+		}
+		const decision = await decide(
+			{
+				name: "escalate",
+				rules: ESCALATE_RULES,
+				question: ESCALATE_QUESTION,
+				evidence: escalateEvidence({
+					instruction: this.deps.instruction ?? "",
+					from: `${this.current.model.provider}/${this.current.model.id}`,
+					to: `${target.provider}/${target.id}`,
+					failures: this.failures,
+				}),
+				choices: ESCALATE_CHOICES,
+				fallback: "escalate",
+				parentSpanId: rootSpan,
+			},
+			signal,
+		);
+		if (signal?.aborted) return;
+		if (decision.choice === "escalate") this.escalate({ trigger: pending.trigger, reason: decision.fallback ? pending.reason : `${pending.reason}; ${decision.reason}` }, "mid_run");
+		else this.escalate(pending, "mid_run", decision.reason);
+	}
+
 	/** The effort an escalation switches to: the user's, else the S2 role's, else the run's starting effort; clamped to S2. */
 	private targetEffort(): Effort {
 		const { env, start, target } = this.deps;
@@ -215,5 +281,15 @@ export class Escalation {
 
 	private addUsed(model: Model<Api>): void {
 		this.used.set(`${model.provider}/${model.id}`, { provider: model.provider, id: model.id });
+	}
+}
+
+/** The text of a tool result as pi reports it in `tool_execution_end`; empty when it has none. */
+function resultText(result: unknown): string {
+	const content = (result as { content?: unknown } | null | undefined)?.content;
+	try {
+		return Array.isArray(content) ? contentText(content as Parameters<typeof contentText>[0]) : typeof result === "string" ? result : "";
+	} catch {
+		return "";
 	}
 }

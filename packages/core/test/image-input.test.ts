@@ -145,7 +145,7 @@ describe("agy-p images", () => {
 		};
 		const models = createModels();
 		models.setProvider(agyPProvider({ run }));
-		const model = models.getModel(AGY_P_PROVIDER, "gemini-3.8-flash")!;
+		const model = models.getModel(AGY_P_PROVIDER, "gemini-4-carbon")!;
 		expect(model.input).toContain("image");
 		const msg = await models.completeSimple(model, { messages: [userWithImage] });
 		expect(msg.content).toEqual([{ type: "text", text: "Red." }]);
