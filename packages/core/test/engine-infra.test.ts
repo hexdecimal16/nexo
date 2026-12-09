@@ -12,6 +12,7 @@ import { assistantText, withBudgetLine } from "../src/engine/messages.ts";
 import { createGatedStreamFn } from "../src/engine/provider-gate.ts";
 import { createEngineEnv } from "../src/engine/run.ts";
 import { AGY_P_PROVIDER, AGY_P_REUSE_META } from "../src/providers/agy-p.ts";
+import { CODEX_P_PROVIDER, CODEX_P_REUSE_META } from "../src/providers/codex-p.ts";
 import { KIRO_P_PROVIDER, KIRO_P_REUSE_META } from "../src/providers/kiro-p.ts";
 import { makeEnv } from "./helpers.ts";
 import { Recorder } from "../src/engine/recorder.ts";
@@ -142,6 +143,18 @@ describe("createGatedStreamFn request metadata", () => {
 			await streamFn({ provider: AGY_P_PROVIDER } as never, { messages: [] } as never);
 			await streamFn({ provider: "faux" } as never, { messages: [] } as never);
 			expect(seen[0]!.options).toEqual({ metadata: { [AGY_P_REUSE_META]: on } });
+			expect(seen[1]!.options).toBeUndefined();
+		}
+	});
+
+	it("the engine passes session.reuseCodexSession to codex-p requests only", async () => {
+		for (const on of [true, false]) {
+			const env = makeEnv({ config: { session: { reuseCodexSession: on } } });
+			const { seen, models } = capture();
+			const { streamFn } = createEngineEnv({ ...env.deps, models });
+			await streamFn({ provider: CODEX_P_PROVIDER } as never, { messages: [] } as never);
+			await streamFn({ provider: "faux" } as never, { messages: [] } as never);
+			expect(seen[0]!.options).toEqual({ metadata: { [CODEX_P_REUSE_META]: on } });
 			expect(seen[1]!.options).toBeUndefined();
 		}
 	});

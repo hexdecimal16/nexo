@@ -127,6 +127,8 @@ export const ConfigSchema = Type.Object(
 				reuseKiroSession: Type.Boolean(),
 				/** agy-p keeps a run's agy session open between tools turns and sends only the new entries (see `AgySessionCache`). */
 				reuseAgySession: Type.Boolean(),
+				/** codex-p keeps a conversation's Codex thread loaded between model calls and sends only the new entries (see `SessionCache` in codex-p.ts). */
+				reuseCodexSession: Type.Boolean(),
 			},
 			{ additionalProperties: false },
 		),
@@ -268,7 +270,7 @@ export const DEFAULT_CONFIG: Omit<NexoConfig, "models"> = {
 		escalationCutoff: 0.8,
 		estimateOutputTokens: 4096,
 	},
-	session: { compactAt: 0.8, compactAtBudgetShare: 0.2, reuseKiroSession: true, reuseAgySession: true },
+	session: { compactAt: 0.8, compactAtBudgetShare: 0.2, reuseKiroSession: true, reuseAgySession: true, reuseCodexSession: true },
 	loop: { maxToolCalls: 200, repeatLimit: 3, extendBy: 100, maxExtensions: 2, cleanupCalls: 10 },
 	spawn: { maxParallelSubagents: 4, maxDepth: 4 },
 	instructions: [],

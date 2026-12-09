@@ -68,6 +68,7 @@ import { renderForSummary } from "../session/transcript.ts";
 import { gitProjectRoot, projectScope } from "../session/project-root.ts";
 import { environmentBlock } from "./environment.ts";
 import { AGY_P_PROVIDER, AGY_P_REUSE_META } from "../providers/agy-p.ts";
+import { CODEX_P_PROVIDER, CODEX_P_REUSE_META } from "../providers/codex-p.ts";
 import { KIRO_P_PROVIDER, KIRO_P_REUSE_META } from "../providers/kiro-p.ts";
 import { type ApiKeyResolver, createGatedStreamFn } from "./provider-gate.ts";
 import { Recorder } from "./recorder.ts";
@@ -415,7 +416,9 @@ export function createEngineEnv(deps: EngineDeps): EngineEnv {
 				? { [KIRO_P_REUSE_META]: deps.config.session.reuseKiroSession }
 				: provider === AGY_P_PROVIDER
 					? { [AGY_P_REUSE_META]: deps.config.session.reuseAgySession }
-					: undefined,
+					: provider === CODEX_P_PROVIDER
+						? { [CODEX_P_REUSE_META]: deps.config.session.reuseCodexSession }
+						: undefined,
 		),
 	};
 	const recovered = recoverCrashedRuns(deps.db, isPidAlive, now().toISOString());

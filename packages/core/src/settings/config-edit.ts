@@ -160,6 +160,12 @@ const SETTING_LIST: readonly Omit<SettingDefinition, "group">[] = [
 		type: { kind: "boolean" },
 	},
 	{
+		key: "session.reuseCodexSession",
+		label: "Reuse Codex thread",
+		description: "codex-p models: keep one Codex thread per conversation and send only new messages, instead of the whole transcript on every model call (on/off; faster follow-up turns that read more input from the cache)",
+		type: { kind: "boolean" },
+	},
+	{
 		key: "loop.maxToolCalls",
 		label: "Max tool calls",
 		description: "Most tool calls one run may make before it is stopped and told to report (0 = no cap)",

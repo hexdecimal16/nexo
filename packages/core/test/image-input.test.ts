@@ -79,7 +79,7 @@ describe("codex-p images", () => {
 			};
 		};
 		const models = createModels();
-		models.setProvider(codexPProvider({ run, catalog: async () => ({ models: [{ slug: "gpt-6-astra", base_instructions: "x" }] }) }));
+		models.setProvider(codexPProvider({ run, transport: "exec", catalog: async () => ({ models: [{ slug: "gpt-6-astra", base_instructions: "x" }] }) }));
 		const model = models.getModel(CODEX_P_PROVIDER, "gpt-6-astra")!;
 		expect(model.input).toContain("image");
 		await models.completeSimple(model, { messages: [userWithImage] });
