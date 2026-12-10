@@ -776,7 +776,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 		const runSkill = artifacts.skill;
 		const systemPrompt = renderSystemPrompt({
 			systemPrompt: artifacts.systemPrompt,
-			plannerPrompt: tools.some((t) => t.name === "spawn") ? artifacts.plannerPrompt : null,
+			plannerPrompt: deps.config.spawn.plannerPrompt && tools.some((t) => t.name === "spawn") ? artifacts.plannerPrompt : null,
 			webSearch: tools.some((t) => t.name === "web_search"),
 			workspace,
 			wikisDir: deps.paths.homeRoot,

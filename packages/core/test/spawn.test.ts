@@ -118,6 +118,23 @@ describe("spawn", () => {
 		expect(toolResult).toContain("TASK_GRAPH_CYCLE");
 	});
 
+	it("leaves the planner prompt out when spawn.plannerPrompt is off and keeps the spawn tool", async () => {
+		for (const plannerPrompt of [true, false]) {
+			const env = makeEnv({ config: { spawn: { plannerPrompt } } });
+			let request = "";
+			env.faux.setResponses([
+				async (ctx) => {
+					request = JSON.stringify(ctx);
+					return fauxAssistantMessage("done");
+				},
+			]);
+			const result = await createEngine(env.deps).run({ instruction: "hello" });
+			expect(result.status).toBe("succeeded");
+			expect(request.includes("Parallel work:")).toBe(plannerPrompt);
+			expect(request).toContain('"name":"spawn"');
+		}
+	});
+
 	it("supports nesting to depth 3 and withholds spawn at maxDepth", async () => {
 		const env = makeEnv({ config: { spawn: { maxDepth: 3 } } });
 		let depth3Result = "";

@@ -22,9 +22,14 @@ function outcome(note: ShellNote): string {
 	}
 }
 
+/** First line of a turn message that carries `!` command notes. */
+export const SHELL_NOTES_HEADER = "[nexo] Before this message the user ran shell commands in the workspace:";
+/** Separates the command notes from what the user typed. */
+export const SHELL_NOTES_MESSAGE_LABEL = "\n\n[nexo] The user's message:\n";
+
 /** The user message for a turn that follows `!` commands: the commands with their output, then what the user typed. */
 export function withShellNotes(notes: readonly ShellNote[], instruction: string): string {
 	if (notes.length === 0) return instruction;
 	const blocks = notes.map((n) => `$ ${n.command}\n[${outcome(n)}]\n${n.output.replace(/\n$/, "")}`);
-	return `[nexo] Before this message the user ran shell commands in the workspace:\n\n${blocks.join("\n\n")}\n\n[nexo] The user's message:\n${instruction}`;
+	return `${SHELL_NOTES_HEADER}\n\n${blocks.join("\n\n")}${SHELL_NOTES_MESSAGE_LABEL}${instruction}`;
 }

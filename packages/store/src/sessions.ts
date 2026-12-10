@@ -62,7 +62,14 @@ export interface ShellNote {
 /** One line of `transcript.jsonl`. `message` is a pi `Message`, stored as JSON. */
 export type TranscriptLine =
 	| { type: "message"; turnIndex: number; message: unknown }
-	| { type: "compaction"; turnIndex: number; summary: string; replacedThroughTurn: number };
+	| {
+			type: "compaction";
+			turnIndex: number;
+			summary: string;
+			replacedThroughTurn: number;
+			/** The user's own messages from the replaced turns (and earlier compactions), word for word, oldest first. */
+			userMessages?: string[];
+	  };
 
 export interface SessionRow {
 	id: string;

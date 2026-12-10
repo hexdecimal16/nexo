@@ -148,7 +148,16 @@ export const ConfigSchema = Type.Object(
 			{ additionalProperties: false },
 		),
 		spawn: Type.Object(
-			{ maxParallelSubagents: Type.Integer({ minimum: 1 }), maxDepth: Type.Integer({ minimum: 0 }) },
+			{
+				maxParallelSubagents: Type.Integer({ minimum: 1 }),
+				maxDepth: Type.Integer({ minimum: 0 }),
+				/**
+				 * Adds the planner prompt (when and how to use spawn) to runs that have the spawn tool; off keeps the tool without the
+				 * nudge. Off by default: an A/B over 47 replayed instructions (2026-12-10) found no measurable difference in spawn
+				 * use, judge score or Kiro credits.
+				 */
+				plannerPrompt: Type.Boolean(),
+			},
 			{ additionalProperties: false },
 		),
 		/** Extra instruction files (paths or globs inside the project) loaded into the prompt next to AGENTS.md / CLAUDE.md. */
@@ -272,7 +281,7 @@ export const DEFAULT_CONFIG: Omit<NexoConfig, "models"> = {
 	},
 	session: { compactAt: 0.8, compactAtBudgetShare: 0.2, reuseKiroSession: true, reuseAgySession: true, reuseCodexSession: true },
 	loop: { maxToolCalls: 200, repeatLimit: 3, extendBy: 100, maxExtensions: 2, cleanupCalls: 10 },
-	spawn: { maxParallelSubagents: 4, maxDepth: 4 },
+	spawn: { maxParallelSubagents: 4, maxDepth: 4, plannerPrompt: false },
 	instructions: [],
 	skills: { dirs: ["$NEXO_HOME/skills", "./.nexo/skills"], pins: {} },
 	tools: {

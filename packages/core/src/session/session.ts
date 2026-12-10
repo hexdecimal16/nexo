@@ -50,9 +50,14 @@ import {
 	buildHistory,
 	COMPACTION_SYSTEM_PROMPT,
 	KEEP_VERBATIM_TURNS,
+	keptUserWords,
 	latestCompaction,
 	renderForSummary,
+	restatementPrefixes,
 	titleFrom,
+	userWords,
+	withoutRestatements,
+	withRestatedMessages,
 } from "./transcript.ts";
 import { SessionLock } from "./lock.ts";
 import { expandMentions } from "./mentions.ts";
@@ -428,7 +433,8 @@ export class Session {
 			const invoked = options.skill ? null : parseSkillInvocation(instruction, this.deps.skills.skills.keys());
 			const skill = options.skill ?? invoked?.skill;
 			const expanded = expandMentions(invoked?.instruction ?? instruction, this.state.cwd);
-			const sent = withShellNotes(this.state.pendingShell ?? [], expanded.text);
+			// After a compaction the user's earlier messages are restated before the new one, where rules are kept best.
+			const sent = withRestatedMessages(latestCompaction(this.lines)?.userMessages ?? [], withShellNotes(this.state.pendingShell ?? [], expanded.text));
 			const images = [...expanded.images, ...(options.images ?? [])];
 			const workspace = this.state.workspace;
 			const previous = workspace === null ? latestSessionRunWorkspace(this.deps.db, this.id) : undefined;
@@ -663,10 +669,14 @@ export class Session {
 				this.compactRequested = false;
 				return ctx.history;
 			}
-			const old = active.filter((l) => l.turnIndex <= replacedThroughTurn).map((l) => l.message as Message);
+			const previous = latestCompaction(this.lines);
+			const old = withoutRestatements(
+				active.filter((l) => l.turnIndex <= replacedThroughTurn).map((l) => l.message as Message),
+				restatementPrefixes(this.lines),
+			);
 			const s1 = this.env.registry.get(config.models.s1.provider, config.models.s1.id);
 			const maxChars = Math.floor(s1.contextWindow * COMPACTION_INPUT_WINDOW_SHARE * 4) - COMPACTION_SYSTEM_PROMPT.length;
-			const text = renderForSummary(latestCompaction(this.lines)?.summary ?? "", old, maxChars);
+			const text = renderForSummary(previous?.summary ?? "", old, maxChars);
 			let summary: string;
 			try {
 				summary = await ctx.summarize({ system: COMPACTION_SYSTEM_PROMPT, text });
@@ -676,7 +686,8 @@ export class Session {
 				return ctx.history;
 			}
 			this.compactRequested = false;
-			this.appendLines([{ type: "compaction", turnIndex, summary, replacedThroughTurn }]);
+			const userMessages = keptUserWords([...(previous?.userMessages ?? []), ...userWords(old)]);
+			this.appendLines([{ type: "compaction", turnIndex, summary, replacedThroughTurn, ...(userMessages.length > 0 ? { userMessages } : {}) }]);
 			return buildHistory(this.lines, this.env.now().getTime());
 		};
 	}

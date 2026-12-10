@@ -1,14 +1,24 @@
 import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall, type Message, type TranscriptContext } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
 import { getRun, getSessionRow, insertRun, latestFeedback, listSpans, readRunJson, SessionDir } from "@nexo/store";
 import { type NexoError, REDACTED } from "@nexo/telemetry";
 import type { Prompter } from "@nexo/tools";
 import { createSession, type EngineEvent, listSessions, resumeSession, type SessionDeps } from "../src/index.ts";
 import { runRow } from "../../store/test/fixtures.ts";
-import { renderForSummary } from "../src/session/transcript.ts";
+import { MENTIONED_FILES_HEADER } from "../src/session/mentions.ts";
+import { SHELL_NOTES_HEADER, SHELL_NOTES_MESSAGE_LABEL } from "../src/session/shell.ts";
+import {
+	keptUserWords,
+	renderForSummary,
+	restatementPrefix,
+	userWords,
+	VERBATIM_MESSAGE_CHARS,
+	withoutRestatements,
+	withRestatedMessages,
+} from "../src/session/transcript.ts";
 import { lastToolResultText, makeEnv, type TestEnv } from "./helpers.ts";
 
 /** Non-system messages of a request, as `role:text` lines. */
@@ -218,7 +228,10 @@ describe("session turns", () => {
 		expect(summaryInput).not.toContain("QUESTION-THREE");
 		const joined = fourth.join("\n");
 		expect(fourth[0]).toContain("SUMMARY-OF-ONE");
-		expect(joined).not.toContain("QUESTION-ONE");
+		// The compacted question survives only word for word beside the summary; its answer is gone.
+		expect(fourth[0]).toContain("(1) QUESTION-ONE");
+		expect(fourth.slice(1).join("\n")).not.toContain("QUESTION-ONE");
+		expect(joined).not.toContain("ANSWER-ONE");
 		expect(joined).toContain("QUESTION-TWO");
 		expect(joined).toContain("ANSWER-THREE");
 
@@ -229,8 +242,58 @@ describe("session turns", () => {
 		expect(r4.costUsd).toBeCloseTo(llm + (compaction?.costUsd ?? 0), 10);
 		expect(events.map((e) => e.type)).toEqual(expect.arrayContaining(["compaction_start", "compaction_end"]));
 		const marker = session.transcript().find((l) => l.type === "compaction");
-		expect(marker).toEqual({ type: "compaction", turnIndex: 4, summary: "SUMMARY-OF-ONE", replacedThroughTurn: 1 });
+		expect(marker).toEqual({ type: "compaction", turnIndex: 4, summary: "SUMMARY-OF-ONE", replacedThroughTurn: 1, userMessages: ["QUESTION-ONE"] });
 		expect(session.transcript().filter((l) => l.type === "message")).toHaveLength(8);
+	});
+
+	it("restates the user's compacted messages before each later message, without repeating them in later compactions", async () => {
+		const { env, deps, cwd } = sessionEnv({ config: { session: { compactAt: 0.001 } } });
+		let fifth: string[] = [];
+		let eighth: string[] = [];
+		let lastSummaryInput = "";
+		const summary = (n: number) => async (ctx: TranscriptContext) => {
+			lastSummaryInput = JSON.stringify(ctx.messages);
+			return fauxAssistantMessage(`SUMMARY-${n}`);
+		};
+		env.faux.setResponses([
+			fauxAssistantMessage("ANSWER-1"),
+			fauxAssistantMessage("ANSWER-2"),
+			fauxAssistantMessage("ANSWER-3"),
+			summary(4),
+			fauxAssistantMessage("ANSWER-4"),
+			summary(5),
+			async (ctx) => {
+				fifth = texts(ctx);
+				return fauxAssistantMessage("ANSWER-5");
+			},
+			summary(6),
+			fauxAssistantMessage("ANSWER-6"),
+			summary(7),
+			fauxAssistantMessage("ANSWER-7"),
+			summary(8),
+			async (ctx) => {
+				eighth = texts(ctx);
+				return fauxAssistantMessage("ANSWER-8");
+			},
+		]);
+		const session = createSession(deps, { cwd });
+		for (let i = 1; i <= 8; i++) await session.turn(`QUESTION-${i}`);
+
+		// Turn 5 starts from the compaction of turn 4: question 1 restated right before the new question.
+		const fifthLast = fifth.at(-1) ?? "";
+		expect(fifthLast).toMatch(/^user:\[nexo\] Older turns of this session were compacted\./);
+		expect(fifthLast).toContain("(1) QUESTION-1\n\n[nexo] The user's new message:\nQUESTION-5");
+		expect(fifth[0]).toContain("(1) QUESTION-1\n\n(2) QUESTION-2");
+
+		// Turn 8 compacts turn 5, whose recorded message carries a restatement: it is summarized and kept once.
+		expect(lastSummaryInput).toContain("QUESTION-5");
+		expect(lastSummaryInput).not.toContain("QUESTION-1");
+		const markers = session.transcript().filter((l) => l.type === "compaction");
+		expect(markers.at(-1)).toMatchObject({ turnIndex: 8, replacedThroughTurn: 5, userMessages: [1, 2, 3, 4, 5].map((i) => `QUESTION-${i}`) });
+		const eighthLast = eighth.at(-1) ?? "";
+		expect(eighthLast).toContain("(4) QUESTION-4\n\n[nexo] The user's new message:\nQUESTION-8");
+		expect(eighthLast).not.toContain("QUESTION-5");
+		expect(eighthLast.split("QUESTION-1")).toHaveLength(2);
 	});
 
 	it("compacts when one S2 request with the history would cost more than compactAtBudgetShare of the turn budget", async () => {
@@ -299,7 +362,8 @@ describe("session turns", () => {
 		await session.turn("Q4");
 		expect(session.compactPending).toBe(false);
 		expect(fourth[0]).toContain("SUMMARY");
-		expect(fourth.join("\n")).not.toContain("Q1");
+		expect(fourth[0]).toContain("(1) Q1");
+		expect(fourth.slice(1).join("\n")).not.toContain("Q1");
 		session.clear();
 		await session.turn("Q5");
 		expect(fifth).toHaveLength(1);
@@ -631,6 +695,47 @@ describe("session fixes", () => {
 		expect(again.lastRunId).toBe("crashed-turn");
 		const r = await again.turn("three");
 		expect(getRun(deps.db, r.trajectoryId as string)?.turnIndex).toBe(3);
+	});
+
+	it("keeps the user's own words from compacted messages: typed text and ask_user answers, without nexo's notes", () => {
+		const messages = [
+			{ role: "user", content: `${SHELL_NOTES_HEADER}\n\n$ ls\n[exit code 0]\na.txt${SHELL_NOTES_MESSAGE_LABEL}never delete files`, timestamp: 0 },
+			{
+				role: "user",
+				content: [{ type: "text", text: `summarise this\n\n${MENTIONED_FILES_HEADER}\n<<<nexo:data:mentioned-files>>>\n## a.txt\nFILE-BODY\n<<<nexo:end:mentioned-files>>>` }],
+				timestamp: 0,
+			},
+			{ role: "toolResult", toolCallId: "c1", toolName: "ask_user", content: [{ type: "text", text: "Q: Which env?\nA: Only staging" }], isError: false, timestamp: 0 },
+			{ role: "toolResult", toolCallId: "c2", toolName: "bash", content: [{ type: "text", text: "TOOL-OUTPUT" }], isError: false, timestamp: 0 },
+			{ role: "user", content: "[nexo] Your previous answer did not pass the end-of-run checks, so you continue on a stronger model.", timestamp: 0 },
+			{ role: "user", content: "x".repeat(VERBATIM_MESSAGE_CHARS + 500), timestamp: 0 },
+		] as Message[];
+		const words = userWords(messages);
+		expect(words).toHaveLength(4);
+		expect(words.slice(0, 3)).toEqual([
+			"never delete files",
+			"summarise this\n\n[nexo] (The contents of the files mentioned with @ are left out here.)",
+			"Q: Which env?\nA: Only staging",
+		]);
+		expect(words[3]).toBe(`${"x".repeat(VERBATIM_MESSAGE_CHARS)} […500 characters cut]`);
+	});
+
+	it("keeps the newest user messages that fit the verbatim cap, and strips restatements from recorded messages", () => {
+		const big = (n: number) => `${n}${"y".repeat(4999)}`;
+		expect(keptUserWords([big(1), big(2), big(3)]).map((w) => w[0])).toEqual(["2", "3"]);
+		expect(withRestatedMessages([], "plain")).toBe("plain");
+		const prefix = restatementPrefix(["keep the tests green"]);
+		const sent = withRestatedMessages(["keep the tests green"], "next task");
+		expect(sent.startsWith(prefix)).toBe(true);
+		const stripped = withoutRestatements(
+			[
+				{ role: "user", content: sent, timestamp: 0 },
+				{ role: "user", content: [{ type: "text", text: sent }, { type: "image", data: "AA", mimeType: "image/png" }], timestamp: 0 },
+			],
+			[prefix],
+		);
+		expect(stripped[0]?.content).toBe("next task");
+		expect((stripped[1]?.content as { text?: string }[])[0]?.text).toBe("next task");
 	});
 
 	it("caps the compaction input by dropping the oldest lines first", () => {
