@@ -22,6 +22,7 @@ Running `nexo` for the first time also opens this setup. `nexo update` tells you
 nexo                                            # chat; type /settings to change anything
 nexo run "summarize this folder" --budget 0.25  # one task, then exit
 nexo ui                                         # run inspector: traces, costs, scores
+nexo remote                                     # continue sessions from your phone
 nexo cost --by day                              # what you spent
 nexo doctor                                     # check Node, config, keys and tools
 ```
@@ -29,6 +30,12 @@ nexo doctor                                     # check Node, config, keys and t
 `nexo --help` lists every command. Data lives in `~/.nexo`. Set `NEXO_HOME` to move it.
 
 Images (PNG, JPEG, GIF, WebP) work with every vision model, including the `agy-p`, `claude-p`, `codex-p` and `kiro-p` CLI providers. In the chat, drag an image file into the terminal or press ctrl+v to paste a screenshot; it shows as `[Image #1]`. `@shot.png` attaches an image in the project, `nexo run "…" --image shot.png` attaches one to a task, and the agent's `read` tool opens image files. Large images are scaled down to 2000 px, older images in a long run are replaced by a note (the file can be read again), and `nexo ui` shows the images each run saw.
+
+## From your phone
+
+`nexo remote` serves phone pages for the sessions on this Mac. From the phone you can continue a session or start one, watch thinking and tool output (the expand button does what ctrl+o does in the chat), steer or stop a running turn, and answer tool approvals and nexo's questions. The first start asks for a sign-in password of at least 12 characters; `nexo remote --password` changes it and signs out every phone.
+
+The server listens on 127.0.0.1 only. When Tailscale is installed and signed in on the Mac, `nexo remote` runs `tailscale serve`, so the pages are at `https://<mac>.<tailnet>.ts.net` and only your own devices can open them. Install Tailscale on the phone and sign in with the same account. While it runs, the Mac stays awake when plugged in (`--no-caffeinate` turns that off). A session that is open in a terminal stays locked on the phone until you quit it there, and new sessions start only in folders you have used nexo in before.
 
 ## Settings and keys
 

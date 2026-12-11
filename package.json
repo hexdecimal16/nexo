@@ -6,7 +6,7 @@
   "workspaces": ["packages/*"],
   "scripts": {
     "test": "vitest --run",
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p packages/web/public/tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p packages/web/public/tsconfig.json && tsc --noEmit -p packages/remote/public/tsconfig.json",
     "build": "node scripts/build-release.ts",
     "bump": "node scripts/bump-version.ts",
     "nexo": "node packages/cli/src/bin.ts"

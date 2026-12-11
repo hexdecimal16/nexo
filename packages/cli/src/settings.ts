@@ -7,7 +7,7 @@ import { openLogger } from "./runtime.ts";
 const MAX_PIPED_KEY_BYTES = 64 * 1024;
 
 /** One line from a piped stdin; the key never passes through argv. Resolves null when `signal` aborts or stdin fails first. */
-function readPipedKey(stdin: CliStdio["stdin"], signal: AbortSignal | undefined): Promise<string | null> {
+export function readPipedKey(stdin: CliStdio["stdin"], signal: AbortSignal | undefined): Promise<string | null> {
 	return new Promise((resolve) => {
 		let text = "";
 		let settled = false;
@@ -43,6 +43,11 @@ function readPipedKey(stdin: CliStdio["stdin"], signal: AbortSignal | undefined)
  * prompt, end of input, an input error or an abort; raw mode is always switched off again.
  */
 export function readHiddenKey(stdin: CliStdio["stdin"], stderr: CliIO["stderr"], provider: string, signal: AbortSignal | undefined): Promise<string | null> {
+	return readHiddenLine(stdin, stderr, `API key for ${provider} (input hidden): `, signal);
+}
+
+/** `readHiddenKey` with the caller's own prompt text (the `nexo remote` password prompt): prints `prompt`, then reads one unechoed line. */
+export function readHiddenLine(stdin: CliStdio["stdin"], stderr: CliIO["stderr"], prompt: string, signal: AbortSignal | undefined): Promise<string | null> {
 	return new Promise((resolve) => {
 		let value = "";
 		let settled = false;
@@ -71,7 +76,7 @@ export function readHiddenKey(stdin: CliStdio["stdin"], stderr: CliIO["stderr"],
 			}
 		};
 		if (signal?.aborted) return resolve(null);
-		stderr.write(`API key for ${provider} (input hidden): `);
+		stderr.write(prompt);
 		stdin.setRawMode?.(true);
 		stdin.on("data", onData);
 		stdin.on("end", onEnd);

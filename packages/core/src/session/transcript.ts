@@ -163,7 +163,7 @@ export function withoutRestatements(messages: readonly Message[], prefixes: read
 }
 
 /** What the user typed in a recorded message, without nexo's `!` command notes and the contents of @-mentioned files. */
-function typedText(text: string): string {
+export function typedText(text: string): string {
 	let typed = text;
 	if (typed.startsWith(SHELL_NOTES_HEADER)) {
 		// The last label: command output may contain the label too, what the user typed cannot come before the output.

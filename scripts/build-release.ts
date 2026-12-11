@@ -76,6 +76,11 @@ if (workerUrls === 0) throw new Error("Expected to rewrite at least one new URL(
 
 // 3. Copy assets the compiler does not emit. tsc may have emitted type-only imports from web/public, so clear that first.
 rmSync(join(dist, "web", "public"), { recursive: true, force: true });
+rmSync(join(dist, "remote", "public"), { recursive: true, force: true });
+cpSync(join(packagesDir, "remote/public"), join(dist, "remote/public"), {
+	recursive: true,
+	filter: (src) => !src.endsWith(`${sep}tsconfig.json`),
+});
 cpSync(join(packagesDir, "store/src/migrations"), join(dist, "store/src/migrations"), { recursive: true });
 cpSync(join(packagesDir, "skills/bundled"), join(dist, "skills/bundled"), { recursive: true });
 cpSync(join(packagesDir, "web/public"), join(dist, "web/public"), {

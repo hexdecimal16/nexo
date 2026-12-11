@@ -8,6 +8,20 @@ const LOCK_FILE = "session.lock";
 const held = new Set<string>();
 let exitHookInstalled = false;
 
+/**
+ * The pid of the live process that has the session in `sessionDir` open, read from its `session.lock`; null when no
+ * live process holds it (no lock file, an unreadable one, or one left by a process that has exited).
+ */
+export function sessionLockHolder(sessionDir: string): number | null {
+	let pid = Number.NaN;
+	try {
+		pid = Number(readFileSync(join(sessionDir, LOCK_FILE), "utf8").trim());
+	} catch {
+		return null;
+	}
+	return Number.isInteger(pid) && pid > 0 && isPidAlive(pid) ? pid : null;
+}
+
 function releaseAllOnExit(): void {
 	for (const file of held) {
 		try {

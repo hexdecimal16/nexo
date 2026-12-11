@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f7f4">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111515">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="nexo">
+<title>nexo remote · session</title>
+<link rel="stylesheet" href="/remote.css">
+<link rel="icon" href="data:,">
+<script type="module" src="/lib/theme.ts"></script>
+<script type="module" src="/pages/chat.ts"></script>
+</head>
+<body>
+<div class="screen">
+	<div class="top">
+		<header class="appbar">
+			<a class="iconbtn" href="/" aria-label="Back to sessions"><svg width="22" height="22" aria-hidden="true"><use href="#i-back"/></svg></a>
+			<div class="title">
+				<b id="title">Loading…</b>
+				<span class="sub"><span class="conn reconnecting" id="conn"><span class="dot"></span><span id="conn-text">connecting</span></span><span id="where"></span></span>
+			</div>
+			<button class="iconbtn" id="expand" type="button" aria-pressed="false" aria-label="Expand thinking and tool output"><svg width="22" height="22" aria-hidden="true"><use href="#i-expand"/></svg></button>
+		</header>
+		<div class="banner" id="banner" role="status" hidden>
+			<span class="dot"></span>
+			<span class="grow" id="banner-text"></span>
+			<button class="btn" id="retry" type="button"><svg width="16" height="16" aria-hidden="true"><use href="#i-retry"/></svg>Retry</button>
+		</div>
+	</div>
+
+	<main class="thread" id="thread">
+		<button class="btn ghost center" id="earlier" type="button" hidden>Show earlier turns</button>
+		<div class="items" id="items"></div>
+	</main>
+
+	<div class="composer" id="composer">
+		<div class="inline-error" id="composer-error" role="alert" hidden><svg width="16" height="16" aria-hidden="true"><use href="#i-alert"/></svg><span id="composer-error-text"></span></div>
+		<section class="card approval" id="approval" aria-label="Approval needed" hidden></section>
+		<section class="card question" id="question" aria-label="nexo is asking" hidden></section>
+		<div class="status-line" id="status" hidden>
+			<svg class="spin" width="14" height="14" aria-hidden="true"><use href="#i-spinner"/></svg>
+			<span class="grow" id="status-text">Running</span>
+			<button class="btn danger" id="stop" type="button"><svg width="14" height="14" aria-hidden="true"><use href="#i-stop"/></svg>Stop</button>
+		</div>
+		<div id="queue"></div>
+		<div class="steer-hint" id="steer-hint" hidden>Goes to the running turn at nexo’s next step</div>
+		<form class="inputbar" id="inputbar">
+			<label class="sr" for="ta">Message</label>
+			<textarea id="ta" rows="1" placeholder="Message nexo" enterkeyhint="send"></textarea>
+			<button class="send" id="send" aria-label="Send" disabled><svg width="20" height="20" aria-hidden="true"><use href="#i-send"/></svg></button>
+		</form>
+	</div>
+</div>
+</body>
+</html>

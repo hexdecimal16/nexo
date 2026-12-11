@@ -1,0 +1,195 @@
+// Types shared by the nexo remote server and its pages. No runtime code: the server imports them with `import type`.
+
+/** The error envelope of every failed API call (the same shape as the nexo UI's). */
+export interface ApiErrorBody {
+	error: { code: string; message: string; retryable: boolean; hint: string | null; context: Record<string, unknown> };
+}
+
+/** `GET /api/status`: needs no sign-in. */
+export interface StatusResponse {
+	/** The Mac's name, shown above the password field. */
+	host: string;
+	signedIn: boolean;
+	/** Seconds until sign-in unlocks after too many wrong passwords; 0 when it is open. */
+	lockedSeconds: number;
+}
+
+/** `POST /api/login`: 200 signs the phone in (the cookie is set), 401 is a wrong password, 429 means sign-in is locked. */
+export type LoginResponse = { ok: true } | { ok: false; reason: "wrong_password"; triesLeft: number } | { ok: false; reason: "locked"; retryAfterSeconds: number };
+
+export type Waiting = "approval" | "question";
+
+/** What a session open in nexo remote is doing right now. */
+export interface SessionLive {
+	running: boolean;
+	waiting: Waiting | null;
+}
+
+export interface SessionItem {
+	id: string;
+	title: string;
+	/** The session's directory, with the home directory written as `~`. */
+	cwd: string;
+	status: "active" | "closed";
+	turns: number;
+	costUsd: number;
+	updatedAt: string;
+	/** Null when the session is not open in nexo remote. */
+	live: SessionLive | null;
+	/** True when another nexo process (the Mac's terminal) has the session open. */
+	locked: boolean;
+}
+
+export interface SessionListResponse {
+	sessions: SessionItem[];
+	/** Pass as `before` for the next page; null on the last page. */
+	nextCursor: string | null;
+}
+
+export interface ProjectItem {
+	/** The absolute directory, sent back unchanged to start a session there. */
+	cwd: string;
+	/** The directory with the home directory written as `~`. */
+	label: string;
+	sessions: number;
+}
+
+export interface ProjectsResponse {
+	projects: ProjectItem[];
+}
+
+export interface CreateSessionResponse {
+	id: string;
+}
+
+export interface PromptOption {
+	label: string;
+	description: string | null;
+}
+
+export interface PromptQuestion {
+	question: string;
+	header: string | null;
+	options: PromptOption[];
+	multiSelect: boolean;
+}
+
+/** A tool approval or an `ask_user` call waiting for the phone. All text is redacted. */
+export type PendingPrompt =
+	| { requestId: string; kind: "approval"; question: string; note: string | null; alwaysLabel: string | null }
+	| { requestId: string; kind: "question"; questions: PromptQuestion[] };
+
+export type PromptOutcome = "allowed" | "denied" | "answered" | "skipped" | "cancelled";
+
+export type ApprovalChoice = "once" | "always" | "deny" | "deny_stop";
+
+/** One question's answer as the page sends it: labels of the picked options and an optional typed answer. */
+export interface ClientAnswer {
+	selected: string[];
+	text?: string;
+}
+
+/** Body of `POST /api/sessions/:id/answer`. `answers: null` skips the questions. */
+export type AnswerRequest = { requestId: string; approval: ApprovalChoice } | { requestId: string; answers: ClientAnswer[] | null };
+
+/** A message sent while a turn runs. `steered` ones reach the running turn at its next step; the rest run as the next turn. */
+export interface QueuedItem {
+	id: string;
+	text: string;
+	steered: boolean;
+}
+
+/** Queued messages handed back to the page when a turn stops or fails, to be put back in the message box once. */
+export interface ReturnedDraft {
+	id: number;
+	texts: string[];
+}
+
+export type ToolState = "running" | "ok" | "error";
+
+export type TurnStatus = "succeeded" | "failed" | "aborted" | "budget_exceeded";
+
+/**
+ * The render model. Snapshot items and live stream events are both lists of these, so the page has one renderer.
+ * Every string is redacted on the server. `block` and `tool` events repeat with the same id as they grow.
+ */
+export type RemoteEvent =
+	| { type: "turn_start"; turnIndex: number; text: string; at: string | null }
+	| { type: "block"; blockId: string; runId: string; depth: number; kind: "thinking" | "text"; text: string; done: boolean; durationMs: number | null }
+	| {
+			type: "tool";
+			toolCallId: string;
+			runId: string;
+			depth: number;
+			name: string;
+			/** One line: the command, path, URL or query. */
+			summary: string;
+			/** The arguments as shown in the expanded row. */
+			args: string;
+			state: ToolState;
+			durationMs: number | null;
+			preview: string;
+			/** At most 64 KiB. */
+			output: string;
+	  }
+	/** A subagent run: one row, updated with its latest tool. */
+	| { type: "subagent"; runId: string; taskId: string; instruction: string; state: ToolState; latest: string }
+	| { type: "steer_injected"; text: string }
+	/** Compaction, escalation and loop-guard notices. */
+	| { type: "note"; text: string }
+	| { type: "cost"; turnCostUsd: number }
+	| { type: "prompt"; prompt: PendingPrompt }
+	| { type: "prompt_done"; requestId: string; outcome: PromptOutcome; summary: string }
+	| { type: "queue"; items: QueuedItem[] }
+	| { type: "session"; title: string; costUsd: number; turns: number }
+	| {
+			type: "turn_end";
+			turnIndex: number;
+			status: TurnStatus;
+			costUsd: number | null;
+			durationMs: number | null;
+			model: string | null;
+			error: string | null;
+			stoppedFromPhone: boolean;
+			returned: ReturnedDraft | null;
+	  };
+
+/** What the event stream carries: render events with an id, plus two control events without one. */
+export type StreamEvent = RemoteEvent | { type: "hello"; replayed: number } | { type: "reset" };
+
+/** A page of turns as render items. */
+export interface TurnsPage {
+	items: RemoteEvent[];
+	/** The lowest turn index in `items`; null when there are none. */
+	firstTurn: number | null;
+	/** Turns older than `firstTurn`. */
+	earlierTurns: number;
+	hasEarlier: boolean;
+}
+
+/** `GET /api/sessions/:id`: everything the chat page needs to draw the session and then follow its stream. */
+export interface SessionSnapshot extends TurnsPage {
+	id: string;
+	title: string;
+	cwd: string;
+	costUsd: number;
+	turns: number;
+	running: boolean;
+	turnStartedAt: string | null;
+	turnCostUsd: number;
+	prompt: PendingPrompt | null;
+	queue: QueuedItem[];
+	returned: ReturnedDraft | null;
+	/** Pass as `after` (or `Last-Event-ID`) to the event stream. */
+	lastEventId: string;
+}
+
+export interface SendResponse {
+	result: "started" | "steered" | "queued";
+	queue: QueuedItem[];
+}
+
+export interface StopResponse {
+	stopped: boolean;
+	returned: ReturnedDraft | null;
+}

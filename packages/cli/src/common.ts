@@ -74,6 +74,9 @@ export const USAGE = `Usage:
   nexo doctor [--json]                     check Node, config, keys and the data directory (exit 1 on a failure)
   nexo update                              check npm for a newer version and print the install command
   nexo ui [--port <n>]
+  nexo remote [--port <n>] [--password] [--no-tailscale] [--no-caffeinate]
+                                           drive sessions from a phone browser through Tailscale Serve (port 4319 by default);
+                                           --password sets a new sign-in password, which signs out every phone
 `;
 
 export const EXIT_SIGINT = 130;

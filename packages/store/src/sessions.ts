@@ -142,9 +142,17 @@ export function getSessionRow(db: Db, id: string): SessionRow | undefined {
 }
 
 /** Sessions, most recently updated first; `withTurns` leaves out sessions that never ran a turn (no recorded turn and no linked run). */
-export function listSessionRows(db: Db, options: { limit?: number; withTurns?: boolean; underDir?: string | readonly string[] } = {}): SessionRow[] {
+export function listSessionRows(
+	db: Db,
+	options: { limit?: number; withTurns?: boolean; underDir?: string | readonly string[]; before?: { updatedAt: string; id: string } } = {},
+): SessionRow[] {
 	const clauses: string[] = [];
 	const params: SQLInputValue[] = [];
+	// Keyset paging: only sessions that sort after `before` (an older update, or the same update time and a smaller id).
+	if (options.before) {
+		clauses.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
+		params.push(options.before.updatedAt, options.before.updatedAt, options.before.id);
+	}
 	if (options.withTurns) clauses.push("(turns > 0 OR EXISTS (SELECT 1 FROM runs WHERE runs.session_id = sessions.id))");
 	// Sessions started in any of the `underDir` directories or below them (a project's roots, e.g. all its git worktrees).
 	if (options.underDir !== undefined) {
@@ -162,6 +170,27 @@ export function listSessionRows(db: Db, options: { limit?: number; withTurns?: b
 		.prepare(`SELECT * FROM sessions ${where}ORDER BY updated_at DESC, id DESC LIMIT ?`)
 		.all(...params, options.limit ?? 20)
 		.map(decode);
+}
+
+/** A directory nexo sessions were started in. */
+export interface SessionProject {
+	cwd: string;
+	/** Sessions started there that ran a turn. */
+	sessions: number;
+	/** Latest update of any of them. */
+	lastUsedAt: string;
+}
+
+/** The distinct directories of sessions that ran a turn, with how many sessions each has, most recently used first. */
+export function listSessionProjects(db: Db, options: { limit?: number } = {}): SessionProject[] {
+	return db
+		.prepare(
+			`SELECT cwd, COUNT(*) AS n, MAX(updated_at) AS last FROM sessions
+WHERE (turns > 0 OR EXISTS (SELECT 1 FROM runs WHERE runs.session_id = sessions.id))
+GROUP BY cwd ORDER BY last DESC, cwd ASC LIMIT ?`,
+		)
+		.all(options.limit ?? 100)
+		.map((row) => ({ cwd: String(row.cwd), sessions: Number(row.n), lastUsedAt: String(row.last) }));
 }
 
 /** One row of the Sessions page: the session's totals plus what its turns (root runs) look like. */

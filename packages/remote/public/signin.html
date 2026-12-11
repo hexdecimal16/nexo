@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f7f4">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111515">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="nexo">
+<title>nexo remote · sign in</title>
+<link rel="stylesheet" href="/remote.css">
+<link rel="icon" href="data:,">
+<script type="module" src="/lib/theme.ts"></script>
+<script type="module" src="/pages/signin.ts"></script>
+</head>
+<body>
+<main class="unlock">
+	<div class="mark">nexo<span class="caret">_</span></div>
+	<p class="host"><svg width="16" height="16" aria-hidden="true"><use href="#i-laptop"/></svg><span id="host">Your Mac</span></p>
+	<form id="f" novalidate>
+		<div id="err" class="inline-error" role="alert" hidden><svg width="16" height="16" aria-hidden="true"><use href="#i-alert"/></svg><span id="err-text"></span></div>
+		<div class="field">
+			<label for="pw">Password</label>
+			<div class="pw">
+				<input id="pw" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false" enterkeyhint="go" required>
+				<button type="button" class="iconbtn reveal" id="reveal" aria-label="Show password" aria-pressed="false"><svg width="20" height="20" aria-hidden="true"><use href="#i-eye"/></svg></button>
+			</div>
+		</div>
+		<button class="btn primary block" id="go">Sign in</button>
+		<p class="formnote">Use the password you chose on the Mac when you started <span class="mono">nexo remote</span>. To change it, run <span class="mono">nexo remote --password</span> on the Mac. Changing it signs out every phone.</p>
+		<p class="formnote">This phone stays signed in until you sign out or the password changes.</p>
+	</form>
+</main>
+</body>
+</html>

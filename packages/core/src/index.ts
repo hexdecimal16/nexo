@@ -23,6 +23,7 @@ export * from "./scoring/sources.ts";
 export { loadProjectInstructions, type ProjectInstructions } from "./session/project-instructions.ts";
 export { type ExpandedMentions, expandMentions, MENTION_FILE_CHARS } from "./session/mentions.ts";
 export { projectRoot, projectRoots, projectScope } from "./session/project-root.ts";
+export { sessionLockHolder } from "./session/lock.ts";
 export * from "./session/session.ts";
 export * from "./session/prompt-history.ts";
 export * from "./session/transcript.ts";

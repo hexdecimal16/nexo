@@ -14,6 +14,8 @@ export interface NexoPaths {
 	homeRoot: string;
 	/** Prompts typed in interactive sessions, for up-arrow recall across runs. */
 	promptHistory: string;
+	/** Password hash and signed-in phones of `nexo remote`; written with mode 600. */
+	remote: string;
 }
 
 export function resolveNexoPaths(env: NodeJS.ProcessEnv = process.env): NexoPaths {
@@ -29,6 +31,7 @@ export function resolveNexoPaths(env: NodeJS.ProcessEnv = process.env): NexoPath
 		credentials: join(home, "credentials.json"),
 		homeRoot: join(home, "home"),
 		promptHistory: join(home, "history.jsonl"),
+		remote: join(home, "remote.json"),
 	};
 }
 

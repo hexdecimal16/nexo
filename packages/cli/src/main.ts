@@ -26,6 +26,7 @@ import { searchCommand } from "./search.ts";
 import { settingsCommand } from "./settings.ts";
 import { escapeControl } from "@nexo/tui";
 import { runUi } from "./ui.ts";
+import { remoteCommand } from "./remote.ts";
 
 export { type CliIO, type CliOptions, EXIT_SIGINT, EXIT_SIGTERM, exitCodeFor };
 
@@ -300,6 +301,8 @@ export async function runCli(argv: string[], io: CliIO, options: CliOptions = {}
 				const { values } = parseArgs({ args: rest, options: { port: { type: "string" } } });
 				return await runUi({ env: options.env ?? process.env, cwd: options.cwd ?? process.cwd(), port: values.port, io, signal: options.signal, models: options.models });
 			}
+			case "remote":
+				return await remoteCommand(rest, io, options, stdio);
 			case "help":
 			case "--help":
 			case "-h":

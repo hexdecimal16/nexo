@@ -246,6 +246,8 @@ export const ConfigSchema = Type.Object(
 		),
 		telemetry: Type.Optional(LooseSection),
 		ui: Type.Optional(LooseSection),
+		/** `nexo remote`: the loopback port its phone pages are served on (default 4319). */
+		remote: Type.Optional(Type.Object({ port: Type.Optional(Type.Integer({ minimum: 1, maximum: 65535 })) }, { additionalProperties: false })),
 	},
 	{ additionalProperties: false },
 );

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f7f4">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111515">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="nexo">
+<title>nexo remote · sessions</title>
+<link rel="stylesheet" href="/remote.css">
+<link rel="icon" href="data:,">
+<script type="module" src="/lib/theme.ts"></script>
+<script type="module" src="/pages/sessions.ts"></script>
+</head>
+<body>
+<div class="screen">
+	<header class="appbar">
+		<div class="title lead">
+			<b class="brand">nexo<span class="caret">_</span></b>
+			<span class="sub"><span class="conn reconnecting" id="conn"><span class="dot"></span><span id="conn-text">connecting</span></span><span id="host"></span></span>
+		</div>
+		<button class="iconbtn" id="search-btn" type="button" aria-label="Search sessions" aria-expanded="false" aria-controls="search-wrap"><svg width="22" height="22" aria-hidden="true"><use href="#i-search"/></svg></button>
+		<button class="iconbtn" id="menu-btn" type="button" aria-label="Settings" aria-haspopup="dialog"><svg width="22" height="22" aria-hidden="true"><use href="#i-gear"/></svg></button>
+	</header>
+	<main class="pad">
+		<label class="search" id="search-wrap" hidden><svg width="18" height="18" aria-hidden="true"><use href="#i-search"/></svg><span class="sr">Search sessions</span><input id="q" type="search" placeholder="Title or project" autocomplete="off" enterkeyhint="search"></label>
+		<h1>Sessions</h1>
+		<p class="lede">Pick one to continue. A session keeps running on the Mac when you leave this page.</p>
+		<div id="error" class="inline-error" role="alert" hidden><svg width="16" height="16" aria-hidden="true"><use href="#i-alert"/></svg><span id="error-text"></span></div>
+		<div id="groups"></div>
+		<p class="empty" id="none" hidden>No session matches “<span id="none-q"></span>”.</p>
+		<p class="empty" id="no-sessions" hidden>No sessions yet. Start one with New session, or run nexo on the Mac.</p>
+		<button class="btn block more-btn" id="more" type="button" hidden>Show older sessions</button>
+	</main>
+	<div class="composer">
+		<button class="btn primary block" id="new-btn" type="button"><svg width="18" height="18" aria-hidden="true"><use href="#i-plus"/></svg>New session</button>
+	</div>
+</div>
+
+<dialog class="sheet" id="new" aria-labelledby="new-title">
+	<form id="new-form">
+		<div class="sheet-head"><h2 id="new-title">New session</h2><button type="button" class="btn ghost" id="new-cancel">Cancel</button></div>
+		<div class="sheet-body">
+			<span class="field-label" id="proj-label">Project</span>
+			<div class="panel" role="radiogroup" aria-labelledby="proj-label" id="projects"></div>
+			<p class="formnote">Only folders where you’ve used nexo before, most recent first. To add a folder, run nexo there on the Mac once.</p>
+			<label class="field-label" for="first">First message</label>
+			<textarea id="first" placeholder="What should nexo do?" enterkeyhint="send"></textarea>
+			<p class="formnote">Runs on your default model. Tool approvals come to this phone.</p>
+			<div id="new-error" class="inline-error" role="alert" hidden><svg width="16" height="16" aria-hidden="true"><use href="#i-alert"/></svg><span id="new-error-text"></span></div>
+			<button class="btn primary block start" id="start" disabled>Start session</button>
+		</div>
+	</form>
+</dialog>
+
+<dialog class="sheet" id="menu" aria-labelledby="menu-title">
+	<div class="sheet-head"><h2 id="menu-title">Settings</h2><button type="button" class="btn ghost" id="menu-done">Done</button></div>
+	<div class="sheet-body">
+		<span class="field-label" id="theme-label">Appearance</span>
+		<div class="seg" role="radiogroup" aria-labelledby="theme-label" aria-describedby="theme-note">
+			<label><input type="radio" name="theme" value="system"><svg width="17" height="17" aria-hidden="true"><use href="#i-phone"/></svg>System</label>
+			<label><input type="radio" name="theme" value="light"><svg width="17" height="17" aria-hidden="true"><use href="#i-sun"/></svg>Light</label>
+			<label><input type="radio" name="theme" value="dark"><svg width="17" height="17" aria-hidden="true"><use href="#i-moon"/></svg>Dark</label>
+		</div>
+		<p class="formnote" id="theme-note" aria-live="polite"></p>
+		<div class="menu-gap">
+			<button class="btn danger block" type="button" id="signout">Sign out of this phone</button>
+			<p class="formnote">To sign out every phone, change the password on the Mac with <span class="mono">nexo remote --password</span>.</p>
+		</div>
+	</div>
+</dialog>
+</body>
+</html>
