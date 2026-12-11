@@ -1,21 +1,21 @@
 {
   "name": "@nexo/cli",
-  "version": "0.4.31",
+  "version": "0.4.32",
   "private": true,
   "type": "module",
   "bin": { "nexo": "./src/bin.ts" },
   "exports": { ".": "./src/main.ts" },
   "dependencies": {
     "@earendil-works/pi-ai": "1.8.0",
-    "@nexo/core": "0.4.31",
-    "@nexo/remote": "0.4.31",
-    "@nexo/router": "0.4.31",
-    "@nexo/sdk": "0.4.31",
-    "@nexo/skills": "0.4.31",
-    "@nexo/store": "0.4.31",
-    "@nexo/telemetry": "0.4.31",
-    "@nexo/tools": "0.4.31",
-    "@nexo/tui": "0.4.31",
-    "@nexo/web": "0.4.31"
+    "@nexo/core": "0.4.32",
+    "@nexo/remote": "0.4.32",
+    "@nexo/router": "0.4.32",
+    "@nexo/sdk": "0.4.32",
+    "@nexo/skills": "0.4.32",
+    "@nexo/store": "0.4.32",
+    "@nexo/telemetry": "0.4.32",
+    "@nexo/tools": "0.4.32",
+    "@nexo/tui": "0.4.32",
+    "@nexo/web": "0.4.32"
   }
 }
