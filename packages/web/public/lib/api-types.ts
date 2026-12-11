@@ -111,6 +111,8 @@ export interface SessionListItem {
 	lastTurn: { runId: string; status: RunStatus; startedAt: string } | null;
 	/** Finished turns without a human verdict. */
 	unreviewedTurns: number;
+	/** Where the session is open right now, in the words `nexo sessions` and the phone use; null when nothing has it open. */
+	openIn: "terminal" | "phone" | "app" | "unknown" | null;
 }
 
 export interface SessionListResponse {

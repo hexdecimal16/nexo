@@ -74,6 +74,9 @@ let turnStartedAt: number | null = null;
 let turnCost = 0;
 let sessionCost = 0;
 let cwd = "";
+/** Which program owns the session: nexo remote for this phone, or a terminal chat that shares it. */
+let where: "phone" | "terminal" = "phone";
+let noticeTimer = 0;
 let prompt: PendingPrompt | null = null;
 let shownPromptId: string | null = null;
 let queue: QueuedItem[] = [];
@@ -99,6 +102,16 @@ function nearBottom(): boolean {
 
 function scrollEnd(): void {
 	window.scrollTo(0, document.documentElement.scrollHeight);
+}
+
+/** A short status line under the title: the session moved or closed elsewhere. */
+function showNotice(text: string): void {
+	$("notice-text").textContent = text;
+	$("notice").hidden = false;
+	clearTimeout(noticeTimer);
+	noticeTimer = window.setTimeout(() => {
+		$("notice").hidden = true;
+	}, 6000);
 }
 
 function showError(error: unknown): void {
@@ -271,6 +284,8 @@ function apply(event: RemoteEvent, target: Node, live: boolean): void {
 		case "turn_start":
 			target.appendChild(el("div", { class: "turn-sep" }, `Turn ${event.turnIndex}${event.at ? ` · ${clock(event.at)}` : ""}`));
 			target.appendChild(el("div", { class: "msg user" }, event.text));
+			// What the terminal did is labelled; what this phone did is not.
+			if (event.source === "terminal") target.appendChild(el("div", { class: "steer-cap" }, "from the terminal"));
 			if (live) {
 				running = true;
 				turnStartedAt = event.at ? Date.parse(event.at) : Date.now();
@@ -288,7 +303,7 @@ function apply(event: RemoteEvent, target: Node, live: boolean): void {
 			return;
 		case "steer_injected":
 			target.appendChild(el("div", { class: "msg user steered" }, event.text));
-			target.appendChild(el("div", { class: "steer-cap" }, "sent into the running turn"));
+			target.appendChild(el("div", { class: "steer-cap" }, event.source === "terminal" ? "from the terminal · sent into the running turn" : "sent into the running turn"));
 			return;
 		case "note":
 			target.appendChild(el("div", { class: "turn-foot" }, event.text));
@@ -400,7 +415,8 @@ function renderQueue(): void {
 					});
 			});
 			const how = item.steered ? " · reaches nexo at its next step: " : " · runs when this turn ends: ";
-			return el("div", { class: "queued" }, el("span", {}, el("b", {}, "Queued"), how, el("span", { class: "t" }, item.text)), remove);
+			const from = item.source === "terminal" ? " from the terminal" : "";
+			return el("div", { class: "queued" }, el("span", {}, el("b", {}, "Queued"), from, how, el("span", { class: "t" }, item.text)), remove);
 		}),
 	);
 }
@@ -438,6 +454,7 @@ function buildApproval(p: Extract<PendingPrompt, { kind: "approval" }>): void {
 		el("div", { class: "cap" }, icon("alert", 15), "Approval needed"),
 		el("p", { class: "q" }, p.question),
 		...(p.note ? [el("p", { class: "note" }, p.note)] : []),
+		...(where === "terminal" ? [el("p", { class: "note" }, "Also waiting in the Mac’s terminal. The first answer counts.")] : []),
 		el(
 			"div",
 			{ class: "choices" },
@@ -711,10 +728,12 @@ function connect(): void {
 			return;
 		}
 		if (event.type === "reset") {
-			// The session was reopened on the Mac since the last event seen: start again from a fresh snapshot.
+			// The session moved, closed in the terminal, or was reopened since the last event seen: reload it.
 			stream.close();
 			source = null;
-			void load();
+			if (event.reason === "moved") showNotice("Moved to the Mac’s terminal. You can keep going here.");
+			else if (event.reason === "closed") showNotice("The terminal closed this session. It’s open here now.");
+			window.setTimeout(() => void load(), event.reason ? 600 : 0);
 			return;
 		}
 		const stick = nearBottom();
@@ -740,8 +759,9 @@ function scheduleLoad(): void {
 }
 
 function showLoadError(error: unknown): void {
+	// The server's message says where the session is open (another app, an older nexo) and what to do.
 	const locked = error instanceof ApiError && error.code === "CONFLICT";
-	const text = locked ? "This session is open in the Mac’s terminal. Quit it there to continue it here." : errorText(error);
+	const text = errorText(error);
 	items.replaceChildren(
 		el("div", { class: "load-error" }, el("div", { class: "inline-error", role: "alert" }, icon("alert", 16), el("span", {}, text)), el("a", { class: "btn block", href: "/" }, "Back to sessions")),
 	);
@@ -757,6 +777,8 @@ function draw(snap: SessionSnapshot): void {
 	tools.clear();
 	subagents.clear();
 	setTitle(snap.title);
+	where = snap.where;
+	$("where-strip").hidden = where !== "terminal";
 	cwd = snap.cwd;
 	sessionCost = snap.costUsd;
 	renderWhere();

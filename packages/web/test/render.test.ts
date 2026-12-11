@@ -498,6 +498,7 @@ function sessionItem(overrides: Partial<SessionListItem> = {}): SessionListItem 
 		updatedAt: "2026-10-10T10:00:00.000Z",
 		lastTurn: { runId: "01RUN", status: "succeeded", startedAt: "2026-10-10T09:59:00.000Z" },
 		unreviewedTurns: 0,
+		openIn: null,
 		...overrides,
 	};
 }
@@ -520,8 +521,18 @@ describe("sessions view", () => {
 		expect(second).toContain("–");
 	});
 
+	it("says where each session is open, in the words nexo sessions and the phone use", () => {
+		const markup = renderSessionRows([sessionItem({ openIn: "terminal" }), sessionItem({ id: "y", openIn: "unknown" }), sessionItem({ id: "z" })]).value;
+		const [first, second, third] = markup.split("</tr>");
+		expect(first).toContain(`<span class="badge">terminal</span>`);
+		expect(second).toContain(`<span class="badge">nexo</span>`);
+		expect(third).not.toContain(`class="badge"`);
+		expect(third).toContain("–");
+	});
+
 	it("says so when there are no sessions", () => {
 		expect(renderSessionRows([]).value).toContain("No sessions yet");
+		expect(renderSessionRows([]).value).toContain(`colspan="8"`);
 	});
 });
 

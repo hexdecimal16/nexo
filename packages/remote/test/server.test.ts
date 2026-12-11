@@ -37,7 +37,7 @@ async function setup(authOptions: Partial<RemoteAuthOptions> = {}) {
 		extraHosts: ["mac.tail.ts.net", "mac.tail.ts.net:443"],
 		home: dir,
 		log: (line) => log.push(line),
-		lockHolder: (sessionDir) => (sessionDir.endsWith("HELD") ? 4242 : null),
+		openIn: (sessionDir) => (sessionDir.endsWith("HELD") ? { pid: 4242, openIn: "app" } : null),
 	});
 	cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 	cleanups.push(async () => {
@@ -163,6 +163,17 @@ describe("nexo remote server", () => {
 		const created = await raw(port, "/api/sessions", { method: "POST", headers: { ...WRITE, cookie }, body: JSON.stringify({ cwd: project, text: "hi" }) });
 		expect(created.status).toBe(201);
 		expect(hub.isOpen(created.json().id)).toBe(true);
+	});
+
+	it("lists a session a terminal chat shares as open in the terminal, titled from its first message", async () => {
+		const { port, hub } = await setup();
+		const cookie = await login(port);
+		const link = { send: async () => "started" as const, stop: async () => ({ stopped: false, returned: [] }), answer: async () => {}, removeQueued: async () => {} };
+		hub.attachShared("HELD", link, { title: "", cwd: "/x", turns: 0, costUsd: 0, queue: [], prompt: null, turn: { text: "critique the page", at: new Date().toISOString(), source: "terminal", events: [] } });
+		const list = (await raw(port, "/api/sessions", { headers: { cookie } })).json();
+		expect(list.sessions.find((s: { id: string }) => s.id === "HELD")).toMatchObject({ openIn: "terminal", shared: true, locked: false, title: "critique the page", live: { running: true } });
+		expect(list.sessions.find((s: { id: string }) => s.id === "SESS1")).toMatchObject({ openIn: null, shared: false, locked: false });
+		expect((await raw(port, "/api/sessions/HELD", { headers: { cookie } })).json()).toMatchObject({ where: "terminal", title: "critique the page", running: true });
 	});
 
 	it("maps hub errors to statuses and checks methods and bodies", async () => {

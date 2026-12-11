@@ -35,7 +35,9 @@ Images (PNG, JPEG, GIF, WebP) work with every vision model, including the `agy-p
 
 `nexo remote` serves phone pages for the sessions on this Mac. From the phone you can continue a session or start one, watch thinking and tool output (the expand button does what ctrl+o does in the chat), steer or stop a running turn, and answer tool approvals and nexo's questions. The first start asks for a sign-in password of at least 12 characters; `nexo remote --password` changes it and signs out every phone.
 
-The server listens on 127.0.0.1 only. When Tailscale is installed and signed in on the Mac, `nexo remote` runs `tailscale serve`, so the pages are at `https://<mac>.<tailnet>.ts.net` and only your own devices can open them. Install Tailscale on the phone and sign in with the same account. While it runs, the Mac stays awake when plugged in (`--no-caffeinate` turns that off). A session that is open in a terminal stays locked on the phone until you quit it there, and new sessions start only in folders you have used nexo in before.
+The server listens on 127.0.0.1 only. When Tailscale is installed and signed in on the Mac, `nexo remote` runs `tailscale serve`, so the pages are at `https://<mac>.<tailnet>.ts.net` and only your own devices can open them. Install Tailscale on the phone and sign in with the same account. While it runs, the Mac stays awake when plugged in (`--no-caffeinate` turns that off). New sessions start only in folders you have used nexo in before.
+
+A terminal chat shares its open session with the phone while `nexo remote` runs: the phone follows it live, and what you type, stop or approve on either side happens in the chat. An approval shows on both screens and the first answer counts. Resuming a session in a terminal (`nexo --resume` or `/resume`) while the phone has it open moves it there; a turn started from the phone finishes first. `nexo sessions`, `nexo ui` and the phone say where each session is open: `terminal`, `phone`, `app` (another program on the SDK, which keeps its sessions to itself), or `nexo` for a nexo older than 0.4.33.
 
 ## Settings and keys
 

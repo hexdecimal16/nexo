@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import type { EngineEvent } from "@nexo/core";
+import { type EngineEvent, titleFrom } from "@nexo/core";
 import type { RunStatus, TranscriptLine } from "@nexo/store";
 import { NexoError, type Redactor, toErrorPayload } from "@nexo/telemetry";
 import type { Prompter } from "@nexo/tools";
@@ -15,6 +15,7 @@ import type {
 	SessionSnapshot,
 	StopResponse,
 	TurnStatus,
+	TurnSource,
 	TurnsPage,
 } from "../public/lib/types.ts";
 import { createRemotePrompter, type PromptDone, type RemotePrompter } from "./prompter.ts";
@@ -30,6 +31,8 @@ export const BLOCK_THROTTLE_MS = 150;
 export const MAX_MESSAGE_CHARS = 32_000;
 /** Most messages that can wait behind a running turn. */
 export const MAX_QUEUED = 20;
+/** How long a page waits, after a session moved to a terminal, for the chat to share it before reloading it anyway. */
+export const MOVE_SETTLE_MS = 3000;
 
 const SHUTDOWN_WAIT_MS = 10_000;
 const SUBAGENT_LINE_CHARS = 200;
@@ -65,6 +68,8 @@ export interface HubOptions {
 	createSession(cwd: string, prompter: Prompter): HubSession;
 	/** Run index rows of a session's turns, for the footers of recorded turns. */
 	turnRuns?: (sessionId: string) => TurnRunInfo[];
+	/** The transcript file of a session another program owns, read without opening the session; for shared sessions. */
+	readTranscript?: (sessionId: string) => readonly TranscriptLine[];
 	/** One line per thing worth showing in the Mac's terminal; the text is already redacted. */
 	log?: (line: string) => void;
 	now?: () => number;
@@ -76,6 +81,48 @@ export interface HubOptions {
 }
 
 export type HubListener = (id: string, event: RemoteEvent) => void;
+
+/** Why a page's event stream ends early: the session moved to a terminal chat, or the chat that shared it closed it. */
+export type ResetReason = "moved" | "closed";
+export type HubResetListener = (reason: ResetReason) => void;
+
+/** What the phone can do to a session a terminal chat owns: the hub passes each action to the chat. */
+export interface SharedLink {
+	send(text: string): Promise<SendResponse["result"]>;
+	stop(): Promise<{ stopped: boolean; returned: string[] }>;
+	answer(body: unknown): Promise<void>;
+	removeQueued(itemId: string): Promise<void>;
+}
+
+/** A turn already running when a chat starts sharing its session, replayed so the phone sees it from its start. */
+export interface SharedTurn {
+	text: string;
+	at: string;
+	source: TurnSource;
+	events: EngineEvent[];
+}
+
+/** How the bridge feeds a shared session's entry with what happens in the chat. */
+export interface SharedFeed {
+	sharedTurnStart(text: string, at: string, source: TurnSource): void;
+	sharedEvent(event: EngineEvent): void;
+	sharedTurnEnd(result: HubTurnResult, state: Pick<SharedState, "title" | "turns" | "costUsd">, returned: readonly string[]): void;
+	sharedUpdate(state: Pick<SharedState, "title" | "turns" | "costUsd">): void;
+	sharedPromptShown(prompt: PendingPrompt): void;
+	sharedPromptDone(done: PromptDone): void;
+	sharedQueue(items: readonly QueuedItem[]): void;
+}
+
+/** What a chat reports about the session it shares: counts, its message queue, a waiting request and the running turn. */
+export interface SharedState {
+	title: string;
+	cwd: string;
+	turns: number;
+	costUsd: number;
+	queue: QueuedItem[];
+	prompt: PendingPrompt | null;
+	turn: SharedTurn | null;
+}
 
 /** A live subscription, or `reset` when the requested event id cannot be continued from (the page refetches the snapshot). */
 export type SubscribeResult = { reset: true } | { reset: false; replay: { id: string; event: RemoteEvent }[]; lastEventId: string; unsubscribe(): void };
@@ -119,6 +166,45 @@ interface Queued {
 	/** As typed; redacted only when shown. */
 	text: string;
 	steered: boolean;
+	source: TurnSource;
+}
+
+/**
+ * The read side of a session a terminal chat owns: its counts come from the chat, its recorded turns from the
+ * transcript file. Turns run in the chat, so this view never runs one.
+ */
+class SharedSessionView implements HubSession {
+	readonly id: string;
+	readonly cwd: string;
+	title: string;
+	turns: number;
+	costUsd: number;
+	private readonly read: () => readonly TranscriptLine[];
+
+	constructor(id: string, state: SharedState, read: () => readonly TranscriptLine[]) {
+		this.id = id;
+		this.cwd = state.cwd;
+		this.title = state.title;
+		this.turns = state.turns;
+		this.costUsd = state.costUsd;
+		this.read = read;
+	}
+
+	turn(): Promise<HubTurnResult> {
+		return Promise.reject(conflict("The terminal chat runs this session's turns"));
+	}
+
+	steer(): boolean {
+		return false;
+	}
+
+	clearSteering(): void {}
+
+	transcript(): readonly TranscriptLine[] {
+		return this.read();
+	}
+
+	close(): void {}
 }
 
 interface HubContext {
@@ -132,6 +218,18 @@ interface HubContext {
 	home: string;
 	closing: () => boolean;
 	onIdle: (entry: OpenSession) => void;
+	/** What nexo remote saw of each turn of a session, kept while it runs (see TurnMeta). */
+	turnMeta: (sessionId: string) => Map<number, TurnMeta>;
+}
+
+/**
+ * What nexo remote saw of a turn while it ran, which the transcript does not record: who sent it, who sent each message
+ * steered into it, and whether the phone stopped it. Recorded turns get these labels back when they are drawn again.
+ */
+interface TurnMeta {
+	source: TurnSource;
+	steers: (TurnSource | undefined)[];
+	stoppedFromPhone: boolean;
 }
 
 function conflict(message: string, hint?: string): NexoError {
@@ -192,9 +290,19 @@ class OpenSession {
 	private lastReturnedId = 0;
 	private blockCount = 0;
 	private idleTimer: Timer | null = null;
+	/** Set when a terminal chat owns the session and shares it: the phone's actions go to the chat. */
+	readonly shared: SharedLink | null;
+	private sharedPrompt: PendingPrompt | null = null;
+	/** Set while the session is handed to a terminal chat: no new turn starts, and it closes once its turn ends. */
+	moving = false;
+	private readonly resets = new Map<HubListener, HubResetListener>();
+	private noTurnWaiters: (() => void)[] = [];
+	/** The first turn's message, which titles the session until it has a title of its own. */
+	private firstText = "";
 
-	constructor(ctx: HubContext, factory: (prompter: Prompter) => HubSession) {
+	constructor(ctx: HubContext, factory: (prompter: Prompter) => HubSession, shared: SharedLink | null = null) {
 		this.ctx = ctx;
+		this.shared = shared;
 		this.prompter = createRemotePrompter({
 			redact: (text) => ctx.redact(text),
 			onRequest: (prompt) => this.onPrompt(prompt),
@@ -208,7 +316,16 @@ class OpenSession {
 	}
 
 	live(): SessionLive {
-		return { running: this.turn !== null, waiting: this.prompter.pending()?.kind ?? null };
+		return { running: this.turn !== null, waiting: this.pendingPrompt()?.kind ?? null };
+	}
+
+	/** The session's title, or its first message while the first turn runs. */
+	title(): string {
+		return this.session.title || (this.firstText ? titleFrom(this.firstText) : "");
+	}
+
+	private pendingPrompt(): PendingPrompt | null {
+		return this.shared ? this.sharedPrompt : this.prompter.pending();
 	}
 
 	/** A page is about to use the session: restarts the idle countdown. */
@@ -222,14 +339,15 @@ class OpenSession {
 		const turn = this.turn;
 		return this.ctx.redact({
 			id: this.session.id,
-			title: this.session.title,
+			title: this.title(),
+			where: this.shared ? "terminal" : "phone",
 			cwd: homeLabel(this.session.cwd, this.ctx.home),
 			costUsd: this.session.costUsd,
 			turns: this.session.turns,
 			running: turn !== null,
 			turnStartedAt: turn ? new Date(turn.startedAt).toISOString() : null,
 			turnCostUsd: turn?.costUsd ?? 0,
-			prompt: this.prompter.pending(),
+			prompt: this.pendingPrompt(),
 			queue: this.publicQueue(),
 			returned: this.returned,
 			lastEventId: this.eventId(this.seq),
@@ -243,12 +361,37 @@ class OpenSession {
 	turnsPage(beforeTurn: number | undefined): TurnsPage {
 		const runs = new Map<number, TurnRunInfo>();
 		for (const run of this.ctx.turnRuns(this.session.id)) runs.set(run.turnIndex, run);
-		return turnsPage(this.session.transcript(), { redact: this.ctx.redact, limit: SNAPSHOT_TURNS, runs, ...(beforeTurn === undefined ? {} : { beforeTurn }) });
+		return this.labelled(turnsPage(this.session.transcript(), { redact: this.ctx.redact, limit: SNAPSHOT_TURNS, runs, ...(beforeTurn === undefined ? {} : { beforeTurn }) }));
+	}
+
+	/** Recorded turns with the labels nexo remote saw while they ran: where each message came from, and a Stop on the phone. */
+	private labelled(page: TurnsPage): TurnsPage {
+		const meta = this.ctx.turnMeta(this.session.id);
+		if (meta.size === 0) return page;
+		let current: TurnMeta | undefined;
+		let steer = 0;
+		const items = page.items.map((item): RemoteEvent => {
+			if (item.type === "turn_start") {
+				current = meta.get(item.turnIndex);
+				steer = 0;
+				return current ? { ...item, source: current.source } : item;
+			}
+			if (item.type === "steer_injected" && current) {
+				const source = current.steers[steer];
+				steer += 1;
+				return source ? { ...item, source } : item;
+			}
+			if (item.type === "turn_end" && meta.get(item.turnIndex)?.stoppedFromPhone) return { ...item, stoppedFromPhone: true };
+			return item;
+		});
+		return { ...page, items };
 	}
 
 	/** Starts a turn when idle; otherwise steers the running turn, or queues the message behind it when it cannot be steered. */
-	send(text: string): SendResponse {
+	send(text: string): SendResponse | Promise<SendResponse> {
 		if (this.ctx.closing() || this.closed) throw conflict("nexo remote is stopping");
+		if (this.moving) throw conflict("This session is moving to the Mac's terminal", "Send it again in a moment, here or in the terminal");
+		if (this.shared) return this.sendShared(text);
 		const turn = this.turn;
 		if (!turn) {
 			this.startTurn(text);
@@ -258,13 +401,14 @@ class OpenSession {
 		if (this.queue.length >= MAX_QUEUED) throw new NexoError({ code: "INVALID_REQUEST", message: `At most ${MAX_QUEUED} messages can wait behind a turn` });
 		// A skill command waits for its own turn, as in the TUI: steering would drop the skill pin.
 		const steered = !text.startsWith("/") && this.session.steer(text);
-		this.queue.push({ id: randomBytes(6).toString("hex"), text, steered });
+		this.queue.push({ id: randomBytes(6).toString("hex"), text, steered, source: "phone" });
 		this.emitQueue();
 		return { result: steered ? "steered" : "queued", queue: this.publicQueue() };
 	}
 
 	/** Aborts the running turn and hands the waiting messages back, so nothing starts on its own (as the TUI does). */
-	stop(): StopResponse {
+	stop(): StopResponse | Promise<StopResponse> {
+		if (this.shared) return this.stopShared();
 		const turn = this.turn;
 		if (!turn) return { stopped: false, returned: null };
 		if (!turn.stopRequested) {
@@ -277,12 +421,14 @@ class OpenSession {
 		return { stopped: true, returned: this.returned };
 	}
 
-	answer(body: unknown): void {
+	answer(body: unknown): void | Promise<void> {
+		if (this.shared) return this.shared.answer(body);
 		const { stop } = this.prompter.answer(body);
-		if (stop) this.stop();
+		if (stop) void this.stop();
 	}
 
-	removeQueued(itemId: string): QueuedItem[] {
+	removeQueued(itemId: string): QueuedItem[] | Promise<QueuedItem[]> {
+		if (this.shared) return this.removeShared(itemId);
 		const index = this.queue.findIndex((q) => q.id === itemId);
 		if (index < 0) throw new NexoError({ code: "NOT_FOUND", message: "That message is no longer waiting", hint: "nexo already took it, or it was removed" });
 		const removed = this.queue.splice(index, 1)[0];
@@ -295,7 +441,103 @@ class OpenSession {
 		return this.publicQueue();
 	}
 
-	subscribe(after: string | null, listener: HubListener): SubscribeResult {
+	private async sendShared(text: string): Promise<SendResponse> {
+		const result = await (this.shared as SharedLink).send(text);
+		return { result, queue: this.publicQueue() };
+	}
+
+	private async stopShared(): Promise<StopResponse> {
+		if (this.turn) this.turn.stopRequested = true;
+		const { stopped, returned } = await (this.shared as SharedLink).stop();
+		if (returned.length > 0) this.setReturned(returned);
+		return { stopped, returned: this.returned };
+	}
+
+	private async removeShared(itemId: string): Promise<QueuedItem[]> {
+		await (this.shared as SharedLink).removeQueued(itemId);
+		return this.publicQueue();
+	}
+
+	private setReturned(texts: readonly string[]): void {
+		this.lastReturnedId = Math.max(this.lastReturnedId + 1, this.ctx.now());
+		this.returned = this.ctx.redact({ id: this.lastReturnedId, texts: [...texts] });
+	}
+
+	/** A turn the sharing chat started, typed there or sent from the phone. A turn whose end never arrived ends first. */
+	sharedTurnStart(text: string, at: string, source: TurnSource): void {
+		const open = this.turn;
+		if (open) this.finishTurn(open, { status: "aborted", costUsd: open.costUsd, model: null }, open.turnIndex - 1);
+		this.beginTurn(text, Date.parse(at) || this.ctx.now(), source);
+	}
+
+	/** An engine event of the shared session's running turn. */
+	sharedEvent(event: EngineEvent): void {
+		const turn = this.turn;
+		if (!turn) return;
+		try {
+			this.onEngineEvent(turn, event);
+		} catch (error) {
+			this.ctx.log(`error: session ${shortId(this.id)}: ${this.ctx.redact(toErrorPayload(error).message)}`);
+		}
+	}
+
+	/** The shared session's turn ended in the chat; `returned` are queued messages Stop on the phone took back. */
+	sharedTurnEnd(result: HubTurnResult, state: Pick<SharedState, "title" | "turns" | "costUsd">, returned: readonly string[]): void {
+		this.sharedUpdate(state);
+		const turn = this.turn;
+		if (!turn) return;
+		if (returned.length > 0 && !this.returned) this.setReturned(returned);
+		this.finishTurn(turn, result, turn.turnIndex - 1);
+	}
+
+	/** New counts from the chat: title, turns and cost. */
+	sharedUpdate(state: Pick<SharedState, "title" | "turns" | "costUsd">): void {
+		if (!(this.session instanceof SharedSessionView)) return;
+		const changed = this.session.title !== state.title || this.session.costUsd !== state.costUsd || this.session.turns !== state.turns;
+		this.session.title = state.title;
+		this.session.turns = state.turns;
+		this.session.costUsd = state.costUsd;
+		if (changed && !this.turn) this.emit({ type: "session", title: this.title(), costUsd: state.costUsd, turns: state.turns });
+	}
+
+	/** The chat's approval or question now waiting, answered from either screen. */
+	sharedPromptShown(prompt: PendingPrompt): void {
+		this.sharedPrompt = prompt;
+		this.onPrompt(prompt);
+	}
+
+	sharedPromptDone(done: PromptDone): void {
+		if (this.sharedPrompt?.requestId === done.requestId) this.sharedPrompt = null;
+		this.onPromptDone(done);
+	}
+
+	/** The chat's message queue, which the phone shows and can remove items from. */
+	sharedQueue(items: readonly QueuedItem[]): void {
+		this.queue = items.map((q) => ({ id: q.id, text: q.text, steered: q.steered, source: q.source ?? "terminal" }));
+		this.emitQueue();
+	}
+
+	/** Ends every page's stream; each page reloads and finds the session wherever it is now. */
+	resetPages(reason: ResetReason): void {
+		const resets = [...this.resets.values()];
+		this.resets.clear();
+		this.subscribers.clear();
+		for (const reset of resets) {
+			try {
+				reset(reason);
+			} catch {
+				// a page that went away
+			}
+		}
+	}
+
+	/** Resolves once no turn runs; a waiting request belongs to its turn, so it is gone too. */
+	untilNoTurn(): Promise<void> {
+		if (!this.turn) return Promise.resolve();
+		return new Promise((resolve) => this.noTurnWaiters.push(resolve));
+	}
+
+	subscribe(after: string | null, listener: HubListener, onReset?: HubResetListener): SubscribeResult {
 		let from = this.seq;
 		if (after !== null) {
 			const cut = after.lastIndexOf("-");
@@ -305,12 +547,14 @@ class OpenSession {
 		}
 		const replay = this.buffer.filter((b) => b.seq > from).map((b) => ({ id: this.eventId(b.seq), event: b.event }));
 		this.subscribers.add(listener);
+		if (onReset) this.resets.set(listener, onReset);
 		this.cancelIdle();
 		return {
 			reset: false,
 			replay,
 			lastEventId: this.eventId(this.seq),
 			unsubscribe: () => {
+				this.resets.delete(listener);
 				if (this.subscribers.delete(listener)) this.scheduleIdle();
 			},
 		};
@@ -318,7 +562,8 @@ class OpenSession {
 
 	/** True when nothing needs the session: no page, no turn, no waiting request. */
 	isIdle(): boolean {
-		return this.subscribers.size === 0 && this.turn === null && this.prompter.pending() === null;
+		// A shared session closes when its chat says so, never on a timer here.
+		return this.shared === null && this.subscribers.size === 0 && this.turn === null && this.prompter.pending() === null;
 	}
 
 	/** Closes the session (releasing its lock); false when it could not be closed. */
@@ -339,6 +584,12 @@ class OpenSession {
 	/** Aborts the running turn, waits for it to be recorded, then closes the session. */
 	async shutdown(waitMs: number): Promise<void> {
 		this.cancelIdle();
+		// The chat owns a shared session's turn; nexo remote only stops showing it.
+		if (this.shared) {
+			this.closed = true;
+			this.subscribers.clear();
+			return;
+		}
 		const turn = this.turn;
 		if (turn) {
 			this.session.clearSteering();
@@ -360,11 +611,11 @@ class OpenSession {
 	}
 
 	private publicQueue(): QueuedItem[] {
-		return this.ctx.redact(this.queue.map((q) => ({ id: q.id, text: q.text, steered: q.steered })));
+		return this.ctx.redact(this.queue.map((q) => ({ id: q.id, text: q.text, steered: q.steered, source: q.source })));
 	}
 
 	private emitQueue(): void {
-		this.emit({ type: "queue", items: this.queue.map((q) => ({ id: q.id, text: q.text, steered: q.steered })) });
+		this.emit({ type: "queue", items: this.queue.map((q) => ({ id: q.id, text: q.text, steered: q.steered, source: q.source })) });
 	}
 
 	/** Moves the waiting messages into a draft for the phone's message box. */
@@ -441,16 +692,17 @@ class OpenSession {
 		this.scheduleIdle();
 	}
 
-	private startTurn(text: string): void {
+	/** Marks a turn as running and announces it. A local turn then runs here; a shared one is fed by the chat that runs it. */
+	private beginTurn(text: string, startedAt: number, source: TurnSource): ActiveTurn {
 		this.cancelIdle();
 		this.returned = null;
 		this.tail = [];
 		this.liveItems = [];
-		const turnsBefore = this.session.turns;
+		if (!this.firstText && this.session.turns === 0) this.firstText = text;
 		const turn: ActiveTurn = {
 			controller: new AbortController(),
-			startedAt: this.ctx.now(),
-			turnIndex: turnsBefore + 1,
+			startedAt,
+			turnIndex: this.session.turns + 1,
 			costUsd: 0,
 			stopRequested: false,
 			block: null,
@@ -459,7 +711,14 @@ class OpenSession {
 			done: Promise.resolve(),
 		};
 		this.turn = turn;
-		this.emit({ type: "turn_start", turnIndex: turn.turnIndex, text, at: new Date(turn.startedAt).toISOString() });
+		this.ctx.turnMeta(this.session.id).set(turn.turnIndex, { source, steers: [], stoppedFromPhone: false });
+		this.emit({ type: "turn_start", turnIndex: turn.turnIndex, text, at: new Date(startedAt).toISOString(), source });
+		return turn;
+	}
+
+	private startTurn(text: string): void {
+		const turnsBefore = this.session.turns;
+		const turn = this.beginTurn(text, this.ctx.now(), "phone");
 		let run: Promise<HubTurnResult>;
 		try {
 			run = this.session.turn(text, {
@@ -493,15 +752,18 @@ class OpenSession {
 
 	private finishTurn(turn: ActiveTurn, result: HubTurnResult, turnsBefore: number): void {
 		this.endBlock(turn);
+		const meta = this.ctx.turnMeta(this.session.id).get(turn.turnIndex);
+		if (meta) meta.stoppedFromPhone = turn.stopRequested;
 		for (const tool of turn.tools.values()) this.emit({ ...tool, state: "error", output: "Stopped before it finished." });
 		turn.tools.clear();
 		for (const sub of turn.subagents.values()) if (sub.state === "running") this.emit({ ...sub, state: "error" });
 		const status: TurnStatus = result.status === "running" ? "failed" : result.status;
 		const recorded = this.session.turns > turnsBefore;
-		if (status !== "succeeded" && this.queue.length > 0) this.handBack();
+		// The chat that shares a session drains and hands back its own queue; a session moving to a terminal keeps none.
+		if (!this.shared && (status !== "succeeded" || this.moving) && this.queue.length > 0) this.handBack();
 		this.turn = null;
 		const durationMs = Math.max(0, this.ctx.now() - turn.startedAt);
-		this.emit({ type: "session", title: this.session.title, costUsd: this.session.costUsd, turns: this.session.turns });
+		this.emit({ type: "session", title: this.title(), costUsd: this.session.costUsd, turns: this.session.turns });
 		this.emit({
 			type: "turn_end",
 			turnIndex: turn.turnIndex,
@@ -517,13 +779,16 @@ class OpenSession {
 		this.tail = recorded ? [] : this.liveItems;
 		this.liveItems = [];
 		this.ctx.log(`session ${shortId(this.id)}: turn ${turn.turnIndex} ${status} ($${result.costUsd.toFixed(2)})`);
-		const next = status === "succeeded" && !this.ctx.closing() && !this.closed ? this.queue.shift() : undefined;
+		const next = !this.shared && !this.moving && status === "succeeded" && !this.ctx.closing() && !this.closed ? this.queue.shift() : undefined;
 		if (next) {
 			// Messages steered too late for the turn that just ended run as turns of their own, one at a time.
 			for (const q of this.queue) q.steered = false;
 			this.emitQueue();
 			this.startTurn(next.text);
-		} else this.scheduleIdle();
+		} else {
+			for (const resolve of this.noTurnWaiters.splice(0)) resolve();
+			this.scheduleIdle();
+		}
 	}
 
 	private onEngineEvent(turn: ActiveTurn, event: EngineEvent): void {
@@ -578,12 +843,11 @@ class OpenSession {
 			case "steer_injected": {
 				// The engine injects steered messages in order, so the first steered one in the queue is the one it took.
 				const at = this.queue.findIndex((q) => q.steered);
-				if (at >= 0) {
-					this.queue.splice(at, 1);
-					this.emitQueue();
-				}
+				const taken = at >= 0 ? this.queue.splice(at, 1)[0] : undefined;
+				if (taken) this.emitQueue();
+				this.ctx.turnMeta(this.session.id).get(turn.turnIndex)?.steers.push(taken?.source);
 				this.endBlock(turn);
-				this.emit({ type: "steer_injected", text: event.text });
+				this.emit({ type: "steer_injected", text: event.text, ...(taken ? { source: taken.source } : {}) });
 				return;
 			}
 			case "compaction_start":
@@ -686,6 +950,9 @@ export class RemoteHub {
 	private readonly options: HubOptions;
 	private readonly ctx: HubContext;
 	private readonly sessions = new Map<string, OpenSession>();
+	/** Sessions that just moved to a terminal, with when, until the chat shares them. */
+	private readonly moved = new Map<string, number>();
+	private readonly meta = new Map<string, Map<number, TurnMeta>>();
 	private closing = false;
 
 	constructor(options: HubOptions) {
@@ -701,6 +968,15 @@ export class RemoteHub {
 			home: options.home ?? homedir(),
 			closing: () => this.closing,
 			onIdle: (entry) => this.closeIdle(entry),
+			// Kept per session for as long as nexo remote runs, so the labels survive a move between phone and terminal.
+			turnMeta: (sessionId) => {
+				let meta = this.meta.get(sessionId);
+				if (!meta) {
+					meta = new Map();
+					this.meta.set(sessionId, meta);
+				}
+				return meta;
+			},
 		};
 	}
 
@@ -744,31 +1020,113 @@ export class RemoteHub {
 		return entry.turnsPage(beforeTurn);
 	}
 
-	send(id: string, text: unknown): SendResponse {
+	send(id: string, text: unknown): SendResponse | Promise<SendResponse> {
 		const message = messageText(text);
 		return this.open(id).send(message);
 	}
 
-	stop(id: string): StopResponse {
+	stop(id: string): StopResponse | Promise<StopResponse> {
 		return this.sessions.get(id)?.stop() ?? { stopped: false, returned: null };
 	}
 
 	/** Answers the session's waiting approval or question with the body of `POST …/answer`. */
-	answer(id: string, body: unknown): void {
+	answer(id: string, body: unknown): void | Promise<void> {
 		const entry = this.sessions.get(id);
 		if (!entry) throw conflict("That request is no longer waiting for an answer", "It was answered already or its turn stopped");
-		entry.answer(body);
+		return entry.answer(body);
 	}
 
-	removeQueued(id: string, itemId: string): QueuedItem[] {
+	removeQueued(id: string, itemId: string): QueuedItem[] | Promise<QueuedItem[]> {
 		const entry = this.sessions.get(id);
 		if (!entry) throw new NexoError({ code: "NOT_FOUND", message: "That message is no longer waiting" });
 		return entry.removeQueued(itemId);
 	}
 
 	/** Follows a session's events from `after` (an event id from the snapshot or a `Last-Event-ID`); null follows from now. */
-	subscribe(id: string, after: string | null, listener: HubListener): SubscribeResult {
-		return this.open(id).subscribe(after, listener);
+	subscribe(id: string, after: string | null, listener: HubListener, onReset?: HubResetListener): SubscribeResult {
+		return this.open(id).subscribe(after, listener, onReset);
+	}
+
+	/** True while a terminal chat shares the session with nexo remote. */
+	isShared(id: string): boolean {
+		return (this.sessions.get(id)?.shared ?? null) !== null;
+	}
+
+	/** The title shown for an open session (its first message while the first turn runs); null when it is not open here. */
+	title(id: string): string | null {
+		return this.sessions.get(id)?.title() ?? null;
+	}
+
+	/**
+	 * A terminal chat shares this session: phone pages see it live, and their messages, Stop and answers go to the chat.
+	 * A copy nexo remote still had open is closed first, and its pages reload onto the shared one.
+	 */
+	attachShared(id: string, link: SharedLink, state: SharedState): void {
+		const previous = this.sessions.get(id);
+		if (previous) {
+			this.sessions.delete(id);
+			if (!previous.shared) previous.closeNow();
+			previous.resetPages("moved");
+		}
+		const view = new SharedSessionView(id, state, () => this.options.readTranscript?.(id) ?? []);
+		const entry = new OpenSession(this.ctx, () => view, link);
+		this.sessions.set(id, entry);
+		this.moved.delete(id);
+		entry.sharedQueue(state.queue);
+		if (state.turn) {
+			entry.sharedTurnStart(state.turn.text, state.turn.at, state.turn.source);
+			for (const event of state.turn.events) entry.sharedEvent(event);
+		}
+		if (state.prompt) entry.sharedPromptShown(state.prompt);
+		this.ctx.log(`session ${shortId(id)} is shared from a terminal`);
+	}
+
+	/** The chat stopped sharing the session (it closed it or quit): its pages reload, and the phone can open it itself. */
+	detachShared(id: string, link: SharedLink): void {
+		const entry = this.sessions.get(id);
+		if (!entry || entry.shared !== link) return;
+		this.sessions.delete(id);
+		entry.closeNow();
+		entry.resetPages("closed");
+		this.ctx.log(`session ${shortId(id)} was closed in the terminal`);
+	}
+
+	/** The entry a chat feeds over the bridge, only while that chat's link shares it. */
+	sharedEntry(id: string, link: SharedLink): SharedFeed | undefined {
+		const entry = this.sessions.get(id);
+		return entry && entry.shared === link ? entry : undefined;
+	}
+
+	/**
+	 * Hands a session nexo remote has open to a terminal chat that wants it. No new turn starts; a running one finishes
+	 * (`onWaiting` hears about it first); then the session closes here and its pages reload. False when it is not open here.
+	 */
+	async release(id: string, onWaiting?: () => void): Promise<boolean> {
+		const entry = this.sessions.get(id);
+		if (!entry || entry.shared) return false;
+		entry.moving = true;
+		if (entry.live().running) {
+			onWaiting?.();
+			await entry.untilNoTurn();
+		}
+		if (this.sessions.get(id) !== entry) return true;
+		if (!entry.closeNow()) {
+			entry.moving = false;
+			throw conflict("The session could not be closed for the phone", "Try again in a moment");
+		}
+		this.sessions.delete(id);
+		this.moved.set(id, this.ctx.now());
+		entry.resetPages("moved");
+		this.ctx.log(`session ${shortId(id)} moved to a terminal`);
+		return true;
+	}
+
+	/** After a session moved to a terminal, waits until the chat shares it (at most `waitMs`), so a page never reopens it here first. */
+	async settled(id: string, waitMs: number = MOVE_SETTLE_MS): Promise<void> {
+		const at = this.moved.get(id);
+		if (at === undefined) return;
+		while (this.moved.has(id) && !this.isShared(id) && Date.now() - at < waitMs) await new Promise((resolve) => setTimeout(resolve, 100));
+		this.moved.delete(id);
 	}
 
 	/** Aborts every running turn (each partial turn is recorded) and closes every session. New work is refused from now on. */

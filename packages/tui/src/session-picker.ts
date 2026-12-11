@@ -12,7 +12,12 @@ export interface SessionChoice {
 	turns: number;
 	costUsd: number;
 	updatedAt: string;
+	/** Where the session is open right now, as `listSessions` reports it. */
+	openIn?: "terminal" | "phone" | "app" | "unknown" | null;
 }
+
+/** How the picker says where a session is open, in the words `nexo sessions` and the phone use. */
+const OPEN_PHRASE = { terminal: "open in another terminal", phone: "open on your phone, moves here", app: "open in another app", unknown: "open in an older nexo" } as const;
 
 function ago(iso: string, now: number): string {
 	const minutes = Math.floor((now - Date.parse(iso)) / 60_000);
@@ -27,7 +32,7 @@ export function sessionPickerItems(sessions: readonly SessionChoice[], now: numb
 	return sessions.map((s) => ({
 		value: s.id,
 		label: oneLine(escapeControl(s.title), 60) || "(untitled)",
-		description: `${s.turns} turn${s.turns === 1 ? "" : "s"} · ${usd(s.costUsd)} · ${ago(s.updatedAt, now)} · ${escapeControl(s.id)}`,
+		description: `${s.turns} turn${s.turns === 1 ? "" : "s"} · ${usd(s.costUsd)} · ${ago(s.updatedAt, now)}${s.openIn ? ` · ${OPEN_PHRASE[s.openIn]}` : ""} · ${escapeControl(s.id)}`,
 	}));
 }
 

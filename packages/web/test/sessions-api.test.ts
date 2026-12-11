@@ -44,6 +44,7 @@ describe("GET /api/sessions", () => {
 			updatedAt: "2026-10-10T02:00:00.000Z",
 			lastTurn: { runId: ids.turn2, status: "failed", startedAt: "2026-10-10T00:00:03.000Z" },
 			unreviewedTurns: 1,
+			openIn: null,
 		});
 		expect(body.sessions[1]).toMatchObject({ lastTurn: null, unreviewedTurns: 0 });
 	});

@@ -290,7 +290,7 @@ describe("nexo sessions", () => {
 		const t = io();
 		expect(await runCli(["sessions"], t, { ...h, models: fauxModels() })).toBe(0);
 		const lines = t.out().trimEnd().split("\n") as [string, string, string];
-		expect(lines[0]).toMatch(/^ID\s+TITLE\s+TURNS\s+COST\s+UPDATED$/);
+		expect(lines[0]).toMatch(/^ID\s+TITLE\s+OPEN\s+TURNS\s+COST\s+UPDATED$/);
 		expect(lines).toHaveLength(3);
 		expect(lines[1]).toContain("01BBBB");
 		expect(lines[2]).toContain("\\x1b[31mred");
@@ -302,6 +302,30 @@ describe("nexo sessions", () => {
 		expect(lines[0].indexOf("COST") + 4).toBe(lines[1].indexOf("$0.2500") + 7);
 		expect(lines[2]).toContain("$1.5000");
 		expect(lines[2]).toContain("2026-10-11 00:01");
+	});
+
+	it("shows where each session is open in the OPEN column", async () => {
+		const h = home(roles);
+		const paths = resolveNexoPaths(h.env);
+		addSession(h, "01AAAAAAAAAAAAAAAAAAAAAAAA", { title: "in a terminal" });
+		addSession(h, "01BBBBBBBBBBBBBBBBBBBBBBBB", { title: "older nexo", updatedAt: "2026-10-11T00:02:00.000Z" });
+		addSession(h, "01CCCCCCCCCCCCCCCCCCCCCCCC", { title: "not open", updatedAt: "2026-10-11T00:03:00.000Z" });
+		const a = join(paths.sessions, "01AAAAAAAAAAAAAAAAAAAAAAAA");
+		const b = join(paths.sessions, "01BBBBBBBBBBBBBBBBBBBBBBBB");
+		mkdirSync(a, { recursive: true });
+		mkdirSync(b, { recursive: true });
+		// This test process stands in for the live process that has the sessions open.
+		writeFileSync(join(a, "session.lock"), String(process.pid));
+		writeFileSync(join(a, "session.owner"), JSON.stringify({ pid: process.pid, app: "terminal" }));
+		writeFileSync(join(b, "session.lock"), String(process.pid));
+		const t = io();
+		expect(await runCli(["sessions"], t, { ...h, models: fauxModels() })).toBe(0);
+		const lines = t.out().trimEnd().split("\n");
+		const open = (lines[0] ?? "").indexOf("OPEN");
+		const word = (title: string): string => (lines.find((line) => line.includes(title)) ?? "").slice(open, open + 8).trim();
+		expect(word("in a terminal")).toBe("terminal");
+		expect(word("older nexo")).toBe("nexo");
+		expect(word("not open")).toBe("");
 	});
 
 	it("honours --limit and validates it", async () => {

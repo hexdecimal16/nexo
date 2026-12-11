@@ -11,6 +11,9 @@ import {
 	type NexoConfig,
 	nexoModels,
 	recentPrompts,
+	type ListedSession,
+	listSessions,
+	projectRoots,
 	resumeSession,
 	type RunRequest,
 	type RunResult,
@@ -74,8 +77,17 @@ export interface Nexo {
 	 * apply to sessions started afterwards); call `session.turn(...)` and `session.close()`.
 	 */
 	createSession(options: CreateSessionOptions): Session;
-	/** Reopens a session by id with the current settings. NOT_FOUND for an unknown id, CONFLICT when another process has it open. */
+	/**
+	 * Reopens a session by id with the current settings. NOT_FOUND for an unknown id; CONFLICT when another process has
+	 * it open, with `context.openIn` saying where (`terminal`, `phone`, `app`, or `unknown` for an older nexo).
+	 */
 	resumeSession(id: string): Session;
+	/**
+	 * Sessions that ran a turn, most recently updated first, each with `openIn`: where it is open right now (`terminal`,
+	 * `phone`, `app`, `unknown`) or null. By default the 20 newest from this instance's project (`cwd`); `all` covers
+	 * every project, as `nexo --resume --all` does.
+	 */
+	sessions(options?: { limit?: number; all?: boolean }): ListedSession[];
 	/** Recent runs without a human verdict, worst first (failed, over budget, aborted, low score, unscored). */
 	reviewQueue(options?: ReviewQueueOptions): ReviewQueueItem[];
 	/**
@@ -214,6 +226,10 @@ export function createNexo(options: NexoOptions = {}): Nexo {
 		resumeSession(id) {
 			live();
 			return resumeSession(sessionDeps(), id);
+		},
+		sessions(listOptions = {}) {
+			live();
+			return listSessions(runtime.db, { ...(listOptions.limit !== undefined ? { limit: listOptions.limit } : {}), ...(listOptions.all ? {} : { underDir: projectRoots(cwd) }) });
 		},
 		reviewQueue(queueOptions) {
 			live();

@@ -1,25 +1,45 @@
 import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { isPidAlive } from "@nexo/store";
+import { dirname, join } from "node:path";
+import { isPidAlive, readLockPid, SESSION_LOCK_FILE, SESSION_OWNER_FILE, type SessionApp, type SessionOpenIn, sessionOwnerApp } from "@nexo/store";
 import { NexoError } from "@nexo/telemetry";
 
-const LOCK_FILE = "session.lock";
+// Reading where a session is open lives in the store, so `nexo ui` can show it too; core keeps exporting it.
+export { type SessionApp, type SessionOpenIn, sessionLockHolder, sessionOpenIn } from "@nexo/store";
+
+/** How error messages say where a session is open. */
+const WHERE: Record<SessionOpenIn, string> = {
+	terminal: "in another terminal",
+	phone: "on your phone through nexo remote",
+	app: "in another app",
+	unknown: "in an older nexo",
+};
 
 const held = new Set<string>();
 let exitHookInstalled = false;
 
-/**
- * The pid of the live process that has the session in `sessionDir` open, read from its `session.lock`; null when no
- * live process holds it (no lock file, an unreadable one, or one left by a process that has exited).
- */
-export function sessionLockHolder(sessionDir: string): number | null {
-	let pid = Number.NaN;
+/** Removes the owner file when it is this process's (another process may own the session by now). */
+function removeOwner(sessionDir: string): void {
+	const file = join(sessionDir, SESSION_OWNER_FILE);
 	try {
-		pid = Number(readFileSync(join(sessionDir, LOCK_FILE), "utf8").trim());
+		const owner = JSON.parse(readFileSync(file, "utf8")) as { pid?: unknown };
+		if (owner.pid === process.pid) unlinkSync(file);
 	} catch {
-		return null;
+		// already gone, or not ours
 	}
-	return Number.isInteger(pid) && pid > 0 && isPidAlive(pid) ? pid : null;
+}
+
+/** What to do about a session that is open elsewhere, in the words every surface uses. */
+function conflictHint(openIn: SessionOpenIn, lockFile: string): string {
+	switch (openIn) {
+		case "terminal":
+			return "Quit nexo in that terminal first. Your phone can use it meanwhile through nexo remote.";
+		case "phone":
+			return "Resume it in a terminal chat to move it there, or leave it on the phone; nexo remote lets go of it 2 minutes after the phone leaves it.";
+		case "app":
+			return "Close it in that app first.";
+		default:
+			return `Quit that nexo, or update it so it can share the session. If no nexo process is using it, delete ${lockFile}.`;
+	}
 }
 
 function releaseAllOnExit(): void {
@@ -29,13 +49,15 @@ function releaseAllOnExit(): void {
 		} catch {
 			// already gone
 		}
+		removeOwner(dirname(file));
 	}
 	held.clear();
 }
 
 /**
  * Exclusive ownership of an open session across processes: `session.lock` in the session directory, created with
- * O_EXCL and holding the owner's pid. A lock whose pid is dead is taken over. Released by `release()` or at process exit.
+ * O_EXCL and holding the owner's pid, with `session.owner` beside it naming the kind of program. A lock whose pid is
+ * dead is taken over. Released by `release()` or at process exit.
  */
 export class SessionLock {
 	readonly file: string;
@@ -45,9 +67,9 @@ export class SessionLock {
 		this.file = file;
 	}
 
-	/** Throws CONFLICT when a live process (this one included) holds the lock. */
-	static acquire(sessionDir: string, sessionId: string): SessionLock {
-		const file = join(sessionDir, LOCK_FILE);
+	/** Throws CONFLICT, naming where the session is open, when a live process (this one included) holds the lock. */
+	static acquire(sessionDir: string, sessionId: string, app: SessionApp = "app"): SessionLock {
+		const file = join(sessionDir, SESSION_LOCK_FILE);
 		for (let attempt = 0; attempt < 2; attempt++) {
 			try {
 				writeFileSync(file, String(process.pid), { flag: "wx" });
@@ -56,24 +78,25 @@ export class SessionLock {
 					process.on("exit", releaseAllOnExit);
 					exitHookInstalled = true;
 				}
+				try {
+					writeFileSync(join(sessionDir, SESSION_OWNER_FILE), JSON.stringify({ pid: process.pid, app }));
+				} catch {
+					// Best effort: without it the session shows as open in an older nexo.
+				}
 				return new SessionLock(file);
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
 					throw new NexoError({ code: "STORE_IO", message: `Cannot create ${file}`, cause: error });
 				}
 			}
-			let pid = Number.NaN;
-			try {
-				pid = Number(readFileSync(file, "utf8").trim());
-			} catch {
-				// unreadable: treated as stale
-			}
+			const pid = readLockPid(file);
 			if (Number.isInteger(pid) && pid > 0 && isPidAlive(pid)) {
+				const openIn = sessionOwnerApp(sessionDir, pid);
 				throw new NexoError({
 					code: "CONFLICT",
-					message: `Session ${sessionId} is open in another nexo process (pid ${pid})`,
-					hint: `Close that session first; if no nexo process is using it, delete ${file}`,
-					context: { sessionId, pid },
+					message: `Session ${sessionId} is open ${WHERE[openIn]} (pid ${pid})`,
+					hint: conflictHint(openIn, file),
+					context: { sessionId, pid, openIn },
 				});
 			}
 			try {
@@ -99,5 +122,6 @@ export class SessionLock {
 		} catch {
 			// already gone
 		}
+		removeOwner(dirname(this.file));
 	}
 }

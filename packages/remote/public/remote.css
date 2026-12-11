@@ -326,4 +326,11 @@ dialog.sheet::backdrop { background: rgba(0, 0, 0, 0.38); }
 .md-table th { font-weight: 600; color: var(--muted); }
 .md-table tr:last-child td { border-bottom: 0; }
 .turn-foot.bad { color: var(--bad); }
+
+/* Shared sessions: where the session is open, and the notice when it moves. */
+.st.where { color: var(--fg); }
+.where-strip { display: flex; gap: 8px; align-items: center; padding: 8px 14px; font: 12.5px/17px var(--sans); color: var(--muted); background: var(--panel-2); border-bottom: 1px solid var(--line); }
+.where-strip svg { color: var(--fg); }
+.banner.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 10%, var(--bg)); border-bottom-color: color-mix(in srgb, var(--ok) 40%, var(--line)); }
+.banner.ok .dot { background: var(--ok); animation: none; }
 .iconbtn.small { width: 32px; height: 32px; }

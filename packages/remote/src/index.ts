@@ -1,5 +1,7 @@
 export type * from "../public/lib/types.ts";
 export * from "./auth.ts";
+export * from "./bridge.ts";
+export * from "./share.ts";
 export * from "./hub.ts";
 export * from "./prompter.ts";
 export * from "./render.ts";

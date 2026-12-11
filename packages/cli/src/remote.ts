@@ -4,6 +4,8 @@ import { parseArgs } from "node:util";
 import { createConfiguredMcpHub, createSession, createSettings, nexoModels, resumeSession, type SessionDeps } from "@nexo/core";
 import type { McpHub } from "@nexo/mcp";
 import {
+	type BridgeServer,
+	bridgeSocketPath,
 	type ChildHandle,
 	checkPassword,
 	DEFAULT_REMOTE_PORT,
@@ -14,12 +16,13 @@ import {
 	type RemoteServer,
 	sessionTurnRuns,
 	startChild,
+	startBridgeServer,
 	startRemoteServer,
 	startTailscaleServe,
 	tailscaleSetupSteps,
 } from "@nexo/remote";
 import { BUNDLED_SKILLS_DIR, loadSkills } from "@nexo/skills";
-import { ensureNexoDirs, isPidAlive, openDb, recoverCrashedRuns, resolveNexoPaths } from "@nexo/store";
+import { ensureNexoDirs, isPidAlive, openDb, recoverCrashedRuns, resolveNexoPaths, SessionDir } from "@nexo/store";
 import { NexoError } from "@nexo/telemetry";
 import type { Prompter } from "@nexo/tools";
 import type { CliIO, CliOptions, CliStdio } from "./common.ts";
@@ -27,7 +30,7 @@ import { openLogger } from "./runtime.ts";
 import { readHiddenLine, readPipedKey } from "./settings.ts";
 import { parsePort } from "./ui.ts";
 
-/** The Mac's name as people know it ("Dhairya's MacBook Air"), for the sign-in page; the host name on other systems. */
+/** The Mac's name as people know it ("Alex's MacBook Air"), for the sign-in page; the host name on other systems. */
 function computerName(): string {
 	if (process.platform === "darwin") {
 		try {
@@ -125,6 +128,7 @@ export async function remoteCommand(args: string[], io: CliIO, options: CliOptio
 			reloadConfig: () => settings.reloadConfig(),
 			refreshKeys: () => settings.refreshKeys(),
 			...(mcp ? { mcp } : {}),
+			app: "phone",
 		};
 	};
 
@@ -140,16 +144,27 @@ export async function remoteCommand(args: string[], io: CliIO, options: CliOptio
 		openSession: (id, prompter) => resumeSession(buildDeps(prompter), id),
 		createSession: (dir, prompter) => createSession(buildDeps(prompter), { cwd: dir }),
 		turnRuns: (id) => sessionTurnRuns(db, id),
+		// A session a terminal chat shares stays open in the chat; its recorded turns are read from disk.
+		readTranscript: (id) => {
+			try {
+				return SessionDir.open(paths.sessions, id, settings.redact).readTranscript();
+			} catch {
+				return [];
+			}
+		},
 		log,
 	});
 	const children: ChildHandle[] = [];
 	let server: RemoteServer | null = null;
+	let bridge: BridgeServer | null = null;
 	let stopping = false;
 	try {
 		const tailscale = values["no-tailscale"] === true ? null : await detectTailscale({ env });
 		const extraHosts = tailscale?.state === "ready" ? [tailscale.dnsName, `${tailscale.dnsName}:443`] : [];
 		server = await startRemoteServer({ hub, auth, db, redact: settings.redact, port, extraHosts, hostName: computerName(), log });
 		out(`nexo remote: listening on 127.0.0.1:${server.port}`);
+		bridge = await startBridgeServer({ path: bridgeSocketPath(paths.home), hub });
+		out("Terminal chats share their open session with the phone while this runs.");
 		if (tailscale?.state === "ready") {
 			// Foreground `tailscale serve`: the HTTPS address forwards here only while this child runs.
 			const serve = startTailscaleServe(tailscale.cli, server.port, {
@@ -184,6 +199,7 @@ export async function remoteCommand(args: string[], io: CliIO, options: CliOptio
 		stopping = true;
 		for (const child of children) child.stop();
 		await server?.close();
+		await bridge?.close();
 		await hub.close();
 		await mcp?.close();
 		db.close();

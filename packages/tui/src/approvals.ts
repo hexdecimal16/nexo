@@ -12,8 +12,10 @@ class ApprovalBox extends Container {
 	readonly list: SelectList;
 	private readonly acceptInputAt: number;
 	private readonly now: () => number;
-	constructor(question: string, note: string | undefined, list: SelectList, guardMs: number, now: () => number) {
+	private readonly hint: string;
+	constructor(question: string, note: string | undefined, list: SelectList, guardMs: number, now: () => number, hint: string) {
 		super();
+		this.hint = hint;
 		this.question = question;
 		this.note = note;
 		this.list = list;
@@ -38,7 +40,7 @@ class ApprovalBox extends Container {
 		if (this.note) for (const line of wrapTextWithAnsi(this.note, inner)) lines.push(row(style.gray(line)));
 		lines.push(row(""));
 		for (const line of this.list.render(inner)) lines.push(row(line));
-		for (const line of wrapTextWithAnsi("↑↓ choose · enter select · esc deny · ctrl-c deny and stop the turn", inner)) lines.push(row(style.gray(line)));
+		for (const line of wrapTextWithAnsi(this.hint, inner)) lines.push(row(style.gray(line)));
 		lines.push(border(`╰${"─".repeat(inner + 2)}╯`));
 		return lines;
 	}
@@ -56,7 +58,11 @@ export interface ApprovalPrompterOptions {
 	now?: () => number;
 	/** Applied to every question before it is shown (the policy builds it from unredacted tool arguments). */
 	redact?: (text: string) => string;
+	/** Read when a box opens: another way to answer it, added to the key hint ("or answer on your phone"); null for none. */
+	extraHint?: () => string | null;
 }
+
+const KEY_HINT = "↑↓ choose · enter select · esc deny · ctrl-c deny and stop the turn";
 
 /**
  * A policy Prompter that asks in a bordered box with Allow once, Always allow (when the request offers it) and Deny, drawn by the host in place of the editor. Questions are
@@ -67,6 +73,7 @@ export function createApprovalPrompter(host: ApprovalHost, options: ApprovalProm
 	const guardMs = options.guardMs ?? 400;
 	const now = options.now ?? Date.now;
 	const redact = options.redact ?? ((text: string) => text);
+	const extraHint = options.extraHint ?? (() => null);
 	let queue: Promise<unknown> = Promise.resolve();
 
 	const ask = (request: ApprovalRequest, signal: AbortSignal | undefined): Promise<ApprovalAnswer> =>
@@ -81,7 +88,8 @@ export function createApprovalPrompter(host: ApprovalHost, options: ApprovalProm
 			const list = new SelectList(options, options.length, selectListTheme);
 			list.setSelectedIndex(options.length - 1);
 			const note = request.note ? escapeControl(redact(request.note)) : undefined;
-			const box: Component = new ApprovalBox(escapeControl(redact(request.question)), note, list, guardMs, now);
+			const extra = extraHint();
+			const box: Component = new ApprovalBox(escapeControl(redact(request.question)), note, list, guardMs, now, extra ? `${KEY_HINT} · ${extra}` : KEY_HINT);
 			const hide = host.show(box);
 			let settled = false;
 			const finish = (answer: ApprovalAnswer) => {

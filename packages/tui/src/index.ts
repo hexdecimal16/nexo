@@ -4,3 +4,4 @@ export { runSessionPicker, type SessionChoice, type SessionPickerOptions, sessio
 export { helpText, type ParsedCommand, parseSlashCommand, SLASH_COMMANDS } from "./commands.ts";
 export type { SettingsScreenMode } from "./settings-screen.ts";
 export { escapeControl, escapeControlKeepLines, oneLine } from "./text.ts";
+export type { ChatShare, ShareHandlers, ShareQueuedItem, ShareSource, ShareTurn } from "./share.ts";

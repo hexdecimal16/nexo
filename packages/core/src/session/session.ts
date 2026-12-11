@@ -59,7 +59,7 @@ import {
 	withoutRestatements,
 	withRestatedMessages,
 } from "./transcript.ts";
-import { SessionLock } from "./lock.ts";
+import { type SessionApp, SessionLock, type SessionOpenIn, sessionOpenIn } from "./lock.ts";
 import { expandMentions } from "./mentions.ts";
 import { capShellOutput, withShellNotes } from "./shell.ts";
 
@@ -84,6 +84,11 @@ export interface SessionDeps extends Omit<EngineDeps, "onEvent"> {
 	 * another process, is used and redacted from then on. It must leave the config alone.
 	 */
 	refreshKeys?: () => void;
+	/**
+	 * The kind of program opening the session, recorded next to its lock so every surface can say where it is open: a
+	 * terminal chat, `nexo remote` for the phone, or another app (the default, for SDK callers).
+	 */
+	app?: SessionApp;
 }
 
 export interface CreateSessionOptions {
@@ -427,6 +432,11 @@ export class Session {
 				return refusedResult(this.env.deps.redact(toErrorPayload(error)));
 			}
 			const limit = runBudgetLimit(this.deps.db, config.budgets, this.env.now(), { run: config.budgets.perTurnShare * this.budgetUsd, session: remaining });
+			// Titled from the first message as soon as it runs, so every surface shows the title during the first turn too.
+			if (!this.state.title) {
+				this.state.title = titleFrom(this.env.deps.redact(instruction));
+				this.save();
+			}
 			const turnIndex = this.state.turns + 1;
 			this.onEvent = options.onEvent;
 			// `/impeccable init` pins the skill like `nexo run --skill`, so SDK sessions and the TUI read it the same way.
@@ -767,7 +777,7 @@ export function createSession(deps: SessionDeps, options: CreateSessionOptions):
 		allowAll: options.allowAll ?? null,
 	};
 	const dir = SessionDir.create(deps.paths.sessions, id, deps.redact);
-	const session = openSession(deps, dir, state, [], SessionLock.acquire(dir.root, id));
+	const session = openSession(deps, dir, state, [], SessionLock.acquire(dir.root, id, deps.app));
 	try {
 		if (options.model !== undefined) session.setModel(options.model);
 		if (options.effort !== undefined) session.setEffort(options.effort);
@@ -784,7 +794,7 @@ export function createSession(deps: SessionDeps, options: CreateSessionOptions):
  */
 export function resumeSession(deps: SessionDeps, id: string): Session {
 	const dir = SessionDir.open(deps.paths.sessions, id, deps.redact);
-	const lock = SessionLock.acquire(dir.root, id);
+	const lock = SessionLock.acquire(dir.root, id, deps.app);
 	let state: SessionJson;
 	try {
 		state = dir.readSessionJson();
@@ -803,9 +813,18 @@ export function resumeSession(deps: SessionDeps, id: string): Session {
 	return openSession(deps, dir, state, dir.readTranscript(), lock);
 }
 
-/** Indexed sessions that ran at least one turn, most recently updated first. Throws INVALID_REQUEST for a limit outside 1..1000. */
-export function listSessions(db: Db, options: { limit?: number; underDir?: string | readonly string[] } = {}): SessionSummary[] {
+/** A listed session, with where it is open right now: null when no live process has it open. */
+export type ListedSession = SessionSummary & { openIn: SessionOpenIn | null };
+
+/**
+ * Indexed sessions that ran at least one turn (or are running their first), most recently updated first, each with
+ * where it is open. Throws INVALID_REQUEST for a limit outside 1..1000.
+ */
+export function listSessions(db: Db, options: { limit?: number; underDir?: string | readonly string[] } = {}): ListedSession[] {
 	const limit = options.limit ?? 20;
 	if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw invalid(`limit must be an integer from 1 to 1000, got ${limit}`);
-	return listSessionRows(db, { limit, withTurns: true, ...(options.underDir !== undefined ? { underDir: options.underDir } : {}) });
+	return listSessionRows(db, { limit, withTurns: true, ...(options.underDir !== undefined ? { underDir: options.underDir } : {}) }).map((row) => ({
+		...row,
+		openIn: sessionOpenIn(row.dirPath)?.openIn ?? null,
+	}));
 }

@@ -16,9 +16,10 @@ import {
 import { type EngineEvent, listSessions, projectRoots, type RunResult, type Session, type Settings } from "@nexo/core";
 import type { Effort } from "@nexo/router";
 import { type Db, getSessionRow, reviewQueue, type ScoreStatus, sessionNotFound, type TranscriptLine } from "@nexo/store";
-import { type ErrorPayload, toErrorPayload } from "@nexo/telemetry";
+import { type ErrorPayload, NexoError, toErrorPayload } from "@nexo/telemetry";
 import { describeSessionRule, type Prompter } from "@nexo/tools";
 import { createApprovalPrompter } from "./approvals.ts";
+import type { ChatShare, ShareSource } from "./share.ts";
 import { helpText, isSkillCommand, parseSlashCommand, SLASH_COMMANDS, skillSlashCommands } from "./commands.ts";
 import { Block, DynamicLine, QueuedList, SafeContainer, SafeMarkdown, SubagentLine, SubagentPanel, ThinkingBlock, Ticker, ToolLine, ViewMode } from "./components.ts";
 import { createAutocompleteProvider } from "./file-autocomplete.ts";
@@ -80,6 +81,11 @@ export interface InteractiveOptions {
 		recent: (cwd: string) => readonly string[];
 		record: (entry: { text: string; cwd: string; sessionId: string }) => void;
 	};
+	/**
+	 * Shares the open session with nexo remote, so the phone follows it and can type, stop and answer approvals. The
+	 * caller also wraps the prompter it passes as `SessionDeps.prompter` with the share's, so approvals reach the phone.
+	 */
+	share?: ChatShare;
 }
 
 const DOUBLE_CTRL_C_MS = 1000;
@@ -179,7 +185,10 @@ class InteractiveApp {
 	/** The running work is a `!` command, not a turn. */
 	private runningShell = false;
 	/** Messages typed while a turn or command runs; sent one at a time once it ends, moved back to the editor on abort or failure. */
-	private queued: { text: string; steered: boolean }[] = [];
+	private queued: { id: string; text: string; steered: boolean; source: ShareSource }[] = [];
+	private queueSeq = 0;
+	/** Queued messages Stop on the phone took back; they go to the phone with the turn's end. */
+	private phoneReturned: string[] = [];
 	/** Images attached to drafts (dropped paths, ctrl+v); messages carry the ones whose `[Image #n]` markers they contain. */
 	private readonly images = new ImageAttachments();
 	private replacingPaths = false;
@@ -234,7 +243,10 @@ class InteractiveApp {
 		this.editor.borderColor = (border) => (this.shellMode() ? shellBorder(border) : editorTheme.borderColor(border));
 		this.editor.onSubmit = (text) => this.onSubmit(text);
 		this.editor.onChange = (text) => this.onEditorChange(text);
-		this.prompter = createApprovalPrompter({ show: (box) => this.showApproval(box) }, { now: this.now, redact: (text) => this.settings.redact(text) });
+		this.prompter = createApprovalPrompter(
+			{ show: (box) => this.showApproval(box) },
+			{ now: this.now, redact: (text) => this.settings.redact(text), extraHint: () => (this.options.share?.linked ? "or answer on your phone" : null) },
+		);
 		const root = new SafeContainer();
 		root.addChild(this.chat);
 		root.addChild(this.subagentPanel);
@@ -244,6 +256,16 @@ class InteractiveApp {
 		root.addChild(new DynamicLine(() => this.footerText()));
 		this.tui.addChild(root);
 		this.tui.addInputListener((data) => this.onKey(data));
+		options.share?.attach({
+			submit: (text) => this.submitFromPhone(text),
+			stop: () => this.stopFromPhone(),
+			removeQueued: (itemId) => this.removeQueuedFromPhone(itemId),
+			note: (text) => {
+				this.say(text);
+				this.tui.requestRender();
+			},
+			changed: () => this.tui.requestRender(),
+		});
 	}
 
 	async run(): Promise<number> {
@@ -268,6 +290,7 @@ class InteractiveApp {
 				await this.shutdown(1);
 				throw error;
 			}
+			this.options.share?.setSession(this.session);
 			this.refreshDefaults();
 			// Only the first session seeds the editor; /resume keeps the history already loaded (see switchTo).
 			this.loadPromptHistory(this.session.cwd);
@@ -316,6 +339,8 @@ class InteractiveApp {
 			this.stopTicker();
 			stopTui(this.tui);
 		}
+		this.options.share?.setSession(null);
+		this.options.share?.close();
 		if (this.session && !this.session.running) this.session.close();
 		return code;
 	}
@@ -439,7 +464,18 @@ class InteractiveApp {
 		// Credit-billed providers (Kiro) have no dollar price: their usage shows next to the dollars the other calls cost.
 		const sessionCredits = session.credits + (this.running ? this.turnCredits : 0);
 		const credit = sessionCredits > 0 ? [`${credits(sessionCredits)} credits`] : [];
-		const parts = [escapeControl(model), escapeControl(effort), ...(session.allowAll ? ["allow-all"] : session.autoApprove ? ["auto"] : []), `turn ${usd(turn)}`, ...score, `session ${usd(spent)}/${usd(session.budgetUsd)}`, ...credit, ctx];
+		const parts = [
+			escapeControl(model),
+			escapeControl(effort),
+			...(session.allowAll ? ["allow-all"] : session.autoApprove ? ["auto"] : []),
+			`turn ${usd(turn)}`,
+			...score,
+			`session ${usd(spent)}/${usd(session.budgetUsd)}`,
+			...credit,
+			ctx,
+			// Shown while nexo remote shares this session with the phone.
+			...(this.options.share?.linked ? ["phone"] : []),
+		];
 		return style.gray(parts.join(" · ")) + (this.running ? style.cyan(" · running…") : "");
 	}
 
@@ -566,7 +602,8 @@ class InteractiveApp {
 			// A skill command waits for its own turn: steering would drop the skill pin.
 			const { images, labels } = this.images.resolve(text);
 			const steered = !this.runningShell && !text.startsWith("!") && !text.startsWith("/") && this.session.steer(withImageLabels(text, labels), images);
-			this.queued.push({ text, steered });
+			this.queued.push({ id: this.nextQueueId(), text, steered, source: "terminal" });
+			this.queueChanged();
 			this.say(`queued (${this.queued.length}) · ${steered ? "sent to the agent at its next step" : `sent when the ${this.runningShell ? "command" : "turn"} ends`}`);
 			return;
 		}
@@ -598,8 +635,18 @@ class InteractiveApp {
 		}
 	}
 
-	/** Starts a `!` command or a turn for one message, whether typed just now or taken from the queue. */
-	private dispatch(text: string): void {
+	/** Tells nexo remote what waits behind the running turn, so the phone shows the same queue. */
+	private queueChanged(): void {
+		this.options.share?.queueChanged(this.queued.map((q) => ({ id: q.id, text: q.text, steered: q.steered, source: q.source })));
+	}
+
+	private nextQueueId(): string {
+		this.queueSeq += 1;
+		return `q${this.queueSeq}`;
+	}
+
+	/** Starts a `!` command or a turn for one message, whether typed just now, sent from the phone or taken from the queue. */
+	private dispatch(text: string, source: ShareSource = "terminal"): void {
 		const session = this.session;
 		if (!session) return;
 		let work: Promise<void>;
@@ -609,7 +656,7 @@ class InteractiveApp {
 			work = this.runShell(session, shell);
 		} else {
 			this.add(new Block(escapeControlKeepLines(text), style.dim, "› "));
-			work = this.runTurn(session, text);
+			work = this.runTurn(session, text, source);
 		}
 		// A queued follow-up starts from inside the previous work, so only clear the promise if it is still ours.
 		const tracked = work.finally(() => {
@@ -625,6 +672,7 @@ class InteractiveApp {
 		this.session?.clearSteering();
 		this.editor.setText([...this.queued.map((q) => q.text), draft].filter(Boolean).join("\n\n"));
 		this.queued = [];
+		this.queueChanged();
 		this.tui.requestRender();
 	}
 
@@ -634,7 +682,9 @@ class InteractiveApp {
 		// Steered messages the turn never took (it stopped first) run as later turns instead.
 		for (const q of this.queued) q.steered = false;
 		if (ok) {
-			this.dispatch((this.queued.shift() as { text: string }).text);
+			const next = this.queued.shift() as { text: string; source: ShareSource };
+			this.queueChanged();
+			this.dispatch(next.text, next.source);
 		} else {
 			const count = this.queued.length;
 			this.restoreQueueToEditor();
@@ -645,7 +695,7 @@ class InteractiveApp {
 
 	// Turns
 
-	private async runTurn(session: Session, text: string): Promise<void> {
+	private async runTurn(session: Session, text: string, source: ShareSource = "terminal"): Promise<void> {
 		if (session.continuesOnS2) this.say("continuing on s2 — the previous turn stopped on it before finishing");
 		const abort = new AbortController();
 		this.turnAbort = abort;
@@ -658,10 +708,18 @@ class InteractiveApp {
 		this.subagents.clear();
 		this.subagentThinking.clear();
 		this.startTicker();
+		this.phoneReturned = [];
+		const shared = this.options.share?.turnStarted(text, source);
 		let result: RunResult | null = null;
 		try {
 			const { images, labels } = this.images.resolve(text);
-			result = await session.turn(withImageLabels(text, labels), { signal: abort.signal, onEvent: (event) => this.onEvent(event), ...(images.length > 0 ? { images } : {}) });
+			// The phone hears each event before the chat reacts to it: when a steered message is taken, nexo remote must see
+			// the event while the message is still in its copy of the queue, or it cannot tell who sent it.
+			const onEvent = (event: EngineEvent): void => {
+				shared?.onEvent(event);
+				this.onEvent(event);
+			};
+			result = await session.turn(withImageLabels(text, labels), { signal: abort.signal, onEvent, ...(images.length > 0 ? { images } : {}) });
 		} catch (error) {
 			this.sayError(toErrorPayload(error));
 		} finally {
@@ -675,6 +733,8 @@ class InteractiveApp {
 			this.endThinking();
 			this.currentText = null;
 		}
+		shared?.ended(result, this.phoneReturned);
+		this.phoneReturned = [];
 		if (result) {
 			this.lastTurnCost = result.costUsd;
 			this.lastTurnCredits = result.credits ?? 0;
@@ -744,7 +804,10 @@ class InteractiveApp {
 			case "steer_injected": {
 				if (event.depth !== 0) return;
 				const i = this.queued.findIndex((q) => q.steered);
-				if (i >= 0) this.queued.splice(i, 1);
+				if (i >= 0) {
+					this.queued.splice(i, 1);
+					this.queueChanged();
+				}
 				// The reply to it streams into a new block below the message.
 				this.currentText = null;
 				this.chat.addChild(new Block(escapeControlKeepLines(event.text), style.dim, "› "));
@@ -1083,8 +1146,90 @@ class InteractiveApp {
 		this.tui.requestRender();
 	}
 
+	// The phone, through nexo remote
+
+	/** A message from the phone: a turn, a steer or a queued message, as if typed here. Commands and `!` lines stay in the terminal. */
+	private submitFromPhone(raw: string): "started" | "steered" | "queued" {
+		const text = raw.trim();
+		const session = this.session;
+		if (!session || this.exiting) throw new NexoError({ code: "CONFLICT", message: "The terminal chat has no session open", hint: "Go back to the session list" });
+		if (!text) throw new NexoError({ code: "INVALID_REQUEST", message: "The message is empty" });
+		const command = parseSlashCommand(text);
+		if (text.startsWith("!") || (command && !isSkillCommand(command.name, session.skills()))) {
+			throw new NexoError({ code: "INVALID_REQUEST", message: "Commands and ! lines run from the terminal only", hint: "Type them in the terminal, or send a plain message" });
+		}
+		if (this.running) {
+			const steered = !this.runningShell && !text.startsWith("/") && session.steer(text);
+			this.queued.push({ id: this.nextQueueId(), text, steered, source: "phone" });
+			this.queueChanged();
+			this.say(`from your phone · queued (${this.queued.length}) · ${steered ? "sent to the agent at its next step" : `sent when the ${this.runningShell ? "command" : "turn"} ends`}`);
+			this.tui.requestRender();
+			return steered ? "steered" : "queued";
+		}
+		this.dispatch(text, "phone");
+		this.say("from your phone");
+		this.tui.requestRender();
+		return "started";
+	}
+
+	/** Stop on the phone: the waiting messages go to the phone instead of this editor, then the turn stops. */
+	private stopFromPhone(): { stopped: boolean; returned: string[] } {
+		if (!this.running || !this.turnAbort) return { stopped: false, returned: [] };
+		const returned = this.queued.map((q) => q.text);
+		this.queued = [];
+		this.session?.clearSteering();
+		this.queueChanged();
+		this.phoneReturned = returned;
+		this.turnAbort.abort();
+		const moved = returned.length > 0 ? ` · ${returned.length} queued ${returned.length === 1 ? "message" : "messages"} moved to your phone` : "";
+		this.say(`stopped from your phone${moved}`);
+		this.tui.requestRender();
+		return { stopped: true, returned };
+	}
+
+	private removeQueuedFromPhone(itemId: string): boolean {
+		const index = this.queued.findIndex((q) => q.id === itemId);
+		if (index < 0) return false;
+		const [removed] = this.queued.splice(index, 1);
+		const session = this.session;
+		if (removed?.steered && session) {
+			// Steering has no remove: clear it and steer the others again, in order.
+			session.clearSteering();
+			for (const q of this.queued) if (q.steered) q.steered = session.steer(q.text);
+		}
+		this.queueChanged();
+		this.tui.requestRender();
+		return true;
+	}
+
+	/** /resume of a session nexo remote has open for the phone: it lets go (once a running turn ends), then it opens here. */
+	private async moveFromPhone(current: Session, id: string): Promise<void> {
+		const share = this.options.share;
+		if (!share) return;
+		this.say("moving this session from your phone…");
+		this.tui.requestRender();
+		let released = false;
+		try {
+			released = await share.take(id, () => {
+				this.say("a turn from your phone is still running; the session opens here when it ends");
+				this.tui.requestRender();
+			});
+		} catch (error) {
+			this.sayError(toErrorPayload(error));
+		}
+		if (this.exiting || this.session !== current) return;
+		if (!released) {
+			this.sayError({ code: "CONFLICT", message: "nexo remote did not let go of the session", hint: "Leave it on the phone, or wait 2 minutes after the phone leaves it" });
+			this.tui.requestRender();
+			return;
+		}
+		this.switchTo(current, id, true);
+		if (this.session?.id === id) this.say("moved from your phone · it stays shared with the phone");
+		this.tui.requestRender();
+	}
+
 	/** Opens the target first and closes the current session only once that worked, so a failed resume changes nothing. */
-	private switchTo(current: Session, id: string): void {
+	private switchTo(current: Session, id: string, moved = false): void {
 		const open = this.options.resumeSession;
 		if (!open) return;
 		if (id === current.id) {
@@ -1096,7 +1241,13 @@ class InteractiveApp {
 			if (!getSessionRow(this.options.db, id)) throw sessionNotFound(id);
 			next = open(id, this.prompter);
 		} catch (error) {
-			this.sayError(toErrorPayload(error));
+			const payload = toErrorPayload(error);
+			// Open on the phone: nexo remote hands it over instead of the resume failing.
+			if (!moved && this.options.share && payload.code === "CONFLICT" && (payload.context as { openIn?: unknown } | undefined)?.openIn === "phone") {
+				void this.moveFromPhone(current, id);
+				return;
+			}
+			this.sayError(payload);
 			this.tui.requestRender();
 			return;
 		}
@@ -1110,6 +1261,7 @@ class InteractiveApp {
 		}
 		// The editor's up-arrow history is deliberately not reloaded here: it belongs to the project nexo was started in.
 		this.session = next;
+		this.options.share?.setSession(next);
 		this.turnCost = 0;
 		this.turnCredits = 0;
 		this.lastTurnCost = 0;

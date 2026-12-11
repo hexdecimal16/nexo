@@ -15,6 +15,7 @@ export * from "./review-queue.ts";
 export * from "./runs.ts";
 export * from "./scores.ts";
 export * from "./sessions.ts";
+export * from "./session-owner.ts";
 export * from "./span-tree.ts";
 export * from "./spans.ts";
 export * from "./reindex.ts";

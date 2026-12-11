@@ -1,3 +1,4 @@
+import type { TranscriptLine } from "@nexo/store";
 import { describe, expect, it } from "vitest";
 import type { RemoteEvent } from "../public/lib/types.ts";
 import { ev, makeHub, tick } from "./fakes.ts";
@@ -74,7 +75,7 @@ describe("RemoteHub", () => {
 		const session = sessions.get(id);
 		if (session) session.steerable = false;
 		hub.send(id, "queued one");
-		const stopped = hub.stop(id);
+		const stopped = await hub.stop(id);
 		expect(stopped.stopped).toBe(true);
 		expect(stopped.returned?.texts).toEqual(["queued one"]);
 		expect(session?.calls[0]?.signal?.aborted).toBe(true);
@@ -128,6 +129,44 @@ describe("RemoteHub", () => {
 		expect(hub.subscribe(id, "0123456789ab-1", () => {}).reset).toBe(true);
 		expect(hub.subscribe(id, "not an id", () => {}).reset).toBe(true);
 		if (!live.reset) live.unsubscribe();
+	});
+
+	it("keeps who sent, who steered and who stopped a turn after the turn is recorded", async () => {
+		const { hub, sessions } = makeHub();
+		const { id } = hub.create("/home/me/project", "first");
+		const session = sessions.get(id);
+		if (!session) throw new Error("no session");
+		session.recordOnAbort = true;
+		session.lines = [
+			{ type: "message", turnIndex: 1, message: { role: "user", content: "first" } },
+			{ type: "message", turnIndex: 1, message: { role: "user", content: "steer me" } },
+			{ type: "message", turnIndex: 1, message: { role: "assistant", content: [{ type: "text", text: "partial" }] } },
+		];
+		hub.send(id, "steer me");
+		session.calls[0]?.emit(ev({ type: "steer_injected", runId: "r", depth: 0, text: "steer me" }));
+		await hub.stop(id);
+		await tick();
+		const items = hub.snapshot(id).items;
+		expect(items.find((item) => item.type === "turn_start")).toMatchObject({ turnIndex: 1, text: "first", source: "phone" });
+		expect(items.find((item) => item.type === "steer_injected")).toMatchObject({ text: "steer me", source: "phone" });
+		expect(items.find((item) => item.type === "turn_end")).toMatchObject({ stoppedFromPhone: true });
+	});
+
+	it("labels a recorded turn typed in the terminal of a shared session", () => {
+		const lines: TranscriptLine[] = [];
+		const { hub } = makeHub({ readTranscript: () => lines });
+		const link = { send: async () => "started" as const, stop: async () => ({ stopped: false, returned: [] }), answer: async () => {}, removeQueued: async () => {} };
+		hub.attachShared("CHAT", link, { title: "", cwd: "/home/me/project", turns: 0, costUsd: 0, queue: [], prompt: null, turn: null });
+		const feed = hub.sharedEntry("CHAT", link);
+		feed?.sharedTurnStart("typed in the terminal", new Date().toISOString(), "terminal");
+		lines.push(
+			{ type: "message", turnIndex: 1, message: { role: "user", content: "typed in the terminal" } },
+			{ type: "message", turnIndex: 1, message: { role: "assistant", content: [{ type: "text", text: "ok" }] } },
+		);
+		feed?.sharedTurnEnd({ status: "succeeded", costUsd: 0.01, model: { id: "m" } }, { title: "typed in the terminal", turns: 1, costUsd: 0.01 }, []);
+		const items = hub.snapshot("CHAT").items;
+		expect(items.find((item) => item.type === "turn_start")).toMatchObject({ text: "typed in the terminal", source: "terminal" });
+		expect(items.find((item) => item.type === "turn_end")).toMatchObject({ stoppedFromPhone: false });
 	});
 
 	it("closes a session nothing needs after the idle time, releasing it for the terminal", async () => {

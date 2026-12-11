@@ -1,5 +1,6 @@
 import { parseArgs } from "node:util";
-import { createConfiguredMcpHub, createSession, createSettings, listSessions, nexoModels, projectRoots, recentPrompts, recordPrompt, resumeSession, type SessionDeps } from "@nexo/core";
+import { createConfiguredMcpHub, createSession, createSettings, listSessions, nexoModels, projectRoots, recentPrompts, recordPrompt, resumeSession, type SessionDeps, sessionOpenIn } from "@nexo/core";
+import { bridgeSocketPath, createChatShare } from "@nexo/remote";
 import type { McpHub } from "@nexo/mcp";
 import { EFFORTS, type Effort } from "@nexo/router";
 import { BUNDLED_SKILLS_DIR, loadSkills } from "@nexo/skills";
@@ -94,6 +95,8 @@ export async function interactiveCommand(args: string[], io: CliIO, options: Cli
 	const models = options.models ?? nexoModels();
 	const settings = createSettings({ paths, cwd, env, models });
 	const db = openDb(paths.db);
+	// Shares the open session with nexo remote whenever it runs; does nothing until then.
+	const share = createChatShare({ path: bridgeSocketPath(paths.home), redact: (text) => settings.redact(text) });
 
 	let resumeId: string | null = null;
 	if (parsed.resume) {
@@ -106,7 +109,20 @@ export async function interactiveCommand(args: string[], io: CliIO, options: Cli
 			resumeId = await runSessionPicker({ sessions: rows, terminal: options.terminal, signal: options.signal });
 			if (resumeId === null) return options.signal?.aborted ? EXIT_SIGINT : 0;
 		}
-		if (!getSessionRow(db, resumeId)) throw sessionNotFound(resumeId);
+		const row = getSessionRow(db, resumeId);
+		if (!row) throw sessionNotFound(resumeId);
+		// Open on the phone: nexo remote lets go of it (once a turn started there ends) and the chat opens it.
+		if (sessionOpenIn(row.dirPath)?.openIn === "phone") {
+			io.stderr.write("moving this session from your phone…\n");
+			const released = await share
+				.take(resumeId, () => io.stderr.write("a turn from your phone is still running; the session opens here when it ends (ctrl-c to cancel)\n"), options.signal)
+				.catch(() => false);
+			if (options.signal?.aborted) {
+				share.close();
+				return EXIT_SIGINT;
+			}
+			if (released) io.stderr.write("moved from your phone · it stays shared with the phone\n");
+		}
 	}
 
 	const exit = options.exit ?? (() => {});
@@ -131,18 +147,21 @@ export async function interactiveCommand(args: string[], io: CliIO, options: Cli
 			models,
 			logger,
 			redact: settings.redact,
-			prompter,
+			// Approvals and questions are asked in the chat and on the phone; the first answer counts.
+			prompter: share.prompter(prompter),
 			skills,
 			resolveApiKey: settings.resolveApiKey,
 			reloadConfig: () => settings.reloadConfig(),
 			refreshKeys: () => settings.refreshKeys(),
 			...(mcp ? { mcp } : {}),
+			app: "terminal",
 		};
 	};
 	try {
 		const code = await runInteractive({
 			settings,
 			db,
+			share,
 			terminal: options.terminal,
 			signal: options.signal,
 			openSession: (prompter) => {

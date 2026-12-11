@@ -19,6 +19,12 @@ export type LoginResponse = { ok: true } | { ok: false; reason: "wrong_password"
 
 export type Waiting = "approval" | "question";
 
+/** Where a turn or message came from: this phone, or the terminal chat that shares the session. */
+export type TurnSource = "phone" | "terminal";
+
+/** Where a session is open on the Mac: the same words as `nexo sessions` and the chat (`unknown` is an older nexo). */
+export type OpenIn = "terminal" | "phone" | "app" | "unknown";
+
 /** What a session open in nexo remote is doing right now. */
 export interface SessionLive {
 	running: boolean;
@@ -36,7 +42,11 @@ export interface SessionItem {
 	updatedAt: string;
 	/** Null when the session is not open in nexo remote. */
 	live: SessionLive | null;
-	/** True when another nexo process (the Mac's terminal) has the session open. */
+	/** Where the session is open right now; null when nothing has it open. */
+	openIn: OpenIn | null;
+	/** A terminal chat has it open and shares it, so the phone can use it live. */
+	shared: boolean;
+	/** Open somewhere that does not share it (another app, an older nexo): the phone cannot open it. */
 	locked: boolean;
 }
 
@@ -97,6 +107,8 @@ export interface QueuedItem {
 	id: string;
 	text: string;
 	steered: boolean;
+	/** Where it was typed; absent means this phone. */
+	source?: TurnSource;
 }
 
 /** Queued messages handed back to the page when a turn stops or fails, to be put back in the message box once. */
@@ -114,7 +126,8 @@ export type TurnStatus = "succeeded" | "failed" | "aborted" | "budget_exceeded";
  * Every string is redacted on the server. `block` and `tool` events repeat with the same id as they grow.
  */
 export type RemoteEvent =
-	| { type: "turn_start"; turnIndex: number; text: string; at: string | null }
+	/** `source` is known for live turns only; recorded turns leave it out. */
+	| { type: "turn_start"; turnIndex: number; text: string; at: string | null; source?: TurnSource }
 	| { type: "block"; blockId: string; runId: string; depth: number; kind: "thinking" | "text"; text: string; done: boolean; durationMs: number | null }
 	| {
 			type: "tool";
@@ -134,7 +147,7 @@ export type RemoteEvent =
 	  }
 	/** A subagent run: one row, updated with its latest tool. */
 	| { type: "subagent"; runId: string; taskId: string; instruction: string; state: ToolState; latest: string }
-	| { type: "steer_injected"; text: string }
+	| { type: "steer_injected"; text: string; source?: TurnSource }
 	/** Compaction, escalation and loop-guard notices. */
 	| { type: "note"; text: string }
 	| { type: "cost"; turnCostUsd: number }
@@ -155,7 +168,11 @@ export type RemoteEvent =
 	  };
 
 /** What the event stream carries: render events with an id, plus two control events without one. */
-export type StreamEvent = RemoteEvent | { type: "hello"; replayed: number } | { type: "reset" };
+/**
+ * What the event stream carries: render events with an id, plus control events without one. `reset` tells the page to
+ * reload the session: `moved` when it moved to a terminal chat, `closed` when the chat that shared it closed it.
+ */
+export type StreamEvent = RemoteEvent | { type: "hello"; replayed: number } | { type: "reset"; reason?: "moved" | "closed" };
 
 /** A page of turns as render items. */
 export interface TurnsPage {
@@ -171,6 +188,8 @@ export interface TurnsPage {
 export interface SessionSnapshot extends TurnsPage {
 	id: string;
 	title: string;
+	/** Which program owns the session: nexo remote for this phone, or a terminal chat that shares it. */
+	where: "phone" | "terminal";
 	cwd: string;
 	costUsd: number;
 	turns: number;

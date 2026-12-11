@@ -1,4 +1,5 @@
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { type SessionOpenIn, sessionOpenIn } from "./session-owner.ts";
 import { join } from "node:path";
 import type { SQLInputValue } from "node:sqlite";
 import { NexoError, type Redactor } from "@nexo/telemetry";
@@ -207,6 +208,8 @@ export interface SessionSummary {
 	lastTurn: { runId: string; status: RunStatus; startedAt: string } | null;
 	/** Finished turns without a human verdict (the review queue's notion of unreviewed). */
 	unreviewedTurns: number;
+	/** Where the session is open right now (terminal, phone, app, or unknown for an older nexo); null when nothing has it open. */
+	openIn: SessionOpenIn | null;
 }
 
 /**
@@ -251,6 +254,7 @@ ORDER BY s.updated_at DESC, s.id DESC LIMIT ? OFFSET ?`,
 			updatedAt: session.updatedAt,
 			lastTurn: row.last_id === null ? null : { runId: String(row.last_id), status: row.last_status as RunStatus, startedAt: String(row.last_started_at) },
 			unreviewedTurns: Number(row.unreviewed),
+			openIn: sessionOpenIn(session.dirPath)?.openIn ?? null,
 		};
 	});
 	const { items, nextCursor } = pageOf(summaries, limit, (s) => ({ key: s.updatedAt, id: s.id }));

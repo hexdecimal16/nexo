@@ -3,7 +3,7 @@ import { api, errorText } from "../lib/api.ts";
 import { $, el, icon } from "../lib/dom.ts";
 import { ago, plural, usd } from "../lib/format.ts";
 import { readTheme, setTheme, systemIsDark, type ThemeChoice } from "../lib/theme.ts";
-import type { CreateSessionResponse, ProjectsResponse, SessionItem, SessionListResponse, StatusResponse } from "../lib/types.ts";
+import type { CreateSessionResponse, OpenIn, ProjectsResponse, SessionItem, SessionListResponse, StatusResponse } from "../lib/types.ts";
 
 const REFRESH_MS = 10_000;
 const sheet = $<HTMLDialogElement>("new");
@@ -25,21 +25,31 @@ function showError(error: unknown): void {
 	if (error !== null) $("error-text").textContent = errorText(error);
 }
 
-/** One session as a row: the status spine and status word, the project, turns and cost. A locked one says how to free it. */
+/** Where a session the phone cannot open is open, in the words every surface uses, and what to do about it. */
+const LOCKED: Record<OpenIn, { word: string; help: string }> = {
+	app: { word: "open in another app", help: "Close it in that app to continue here." },
+	unknown: { word: "open in an older nexo", help: "Quit it there, or update that nexo so it can share." },
+	terminal: { word: "open in the Mac’s terminal", help: "It is connecting to nexo remote. Try again in a few seconds." },
+	phone: { word: "open on your phone", help: "Try again in a moment." },
+};
+
+/** One session as a row: the status spine and status word, where it is open, the project, turns and cost. */
 function row(s: SessionItem): HTMLElement {
 	const title = s.title.trim() || "(untitled)";
 	const waiting = s.live?.waiting ?? null;
 	const running = s.live?.running === true;
 	const meta = el("span", { class: "meta" });
-	if (s.locked) meta.append(el("span", { class: "st lock" }, icon("lock", 13), "open in the Mac’s terminal"));
+	const lock = LOCKED[s.openIn ?? "unknown"];
+	if (s.locked) meta.append(el("span", { class: "st lock" }, icon("lock", 13), lock.word));
 	else if (waiting) meta.append(el("span", { class: "st warn" }, icon("alert", 13), waiting === "approval" ? "approval waiting" : "question waiting"));
 	else if (running) meta.append(el("span", { class: "st run" }, icon("spinner", 13, "spin"), "running"));
 	else if (s.status === "closed") meta.append(el("span", { class: "st done" }, "closed"));
+	if (s.shared) meta.append(el("span", { class: "st where" }, icon("laptop", 13), "in the Mac’s terminal"));
 	meta.append(el("span", {}, s.cwd), el("span", {}, `${plural(s.turns, "turn", "turns")} · ${usd(s.costUsd)}`));
 	const kind = s.locked ? "locked" : waiting ? "needs" : running ? "running" : s.status === "closed" ? "closed" : "ok";
 	const parts = [el("span", { class: "ttl" }, title), el("span", { class: "when" }, ago(s.updatedAt)), meta];
 	const node = s.locked
-		? el("div", { class: `row ${kind}`, "aria-disabled": "true" }, ...parts, el("span", { class: "meta" }, "Quit it in the terminal to continue it here."))
+		? el("div", { class: `row ${kind}`, "aria-disabled": "true" }, ...parts, el("span", { class: "meta" }, lock.help))
 		: el("a", { class: `row ${kind}`, href: `/chat.html?id=${encodeURIComponent(s.id)}` }, ...parts);
 	node.dataset.s = `${title} ${s.cwd}`.toLowerCase();
 	return node;

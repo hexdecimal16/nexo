@@ -27,10 +27,10 @@ describe("Tailscale", () => {
 		expect(await detectTailscale(probe([]))).toEqual({ state: "missing" });
 		const cli = "/opt/bin/tailscale";
 		expect(await detectTailscale(probe([cli], json({ BackendState: "NeedsLogin", Self: { DNSName: "" } })))).toEqual({ state: "logged_out", cli, backendState: "NeedsLogin" });
-		expect(await detectTailscale(probe([cli], json({ BackendState: "Running", Self: { DNSName: "Dhairyas-MacBook-Air-2.tail4e7c.ts.net." } })))).toEqual({
+		expect(await detectTailscale(probe([cli], json({ BackendState: "Running", Self: { DNSName: "Example-Mac.tail1234.ts.net." } })))).toEqual({
 			state: "ready",
 			cli,
-			dnsName: "dhairyas-macbook-air-2.tail4e7c.ts.net",
+			dnsName: "example-mac.tail1234.ts.net",
 		});
 		expect(await detectTailscale(probe([cli], { code: 1, stdout: "", stderr: "failed to connect to local tailscaled" }))).toEqual({ state: "error", cli, message: "failed to connect to local tailscaled" });
 		expect((await detectTailscale(probe([cli], json({ BackendState: "Running", Self: { DNSName: "bad name;rm" } })))).state).toBe("error");

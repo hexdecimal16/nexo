@@ -2,11 +2,11 @@ import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { sessionLockHolder } from "@nexo/core";
+import { sessionOpenIn } from "@nexo/core";
 import { type Db, getSessionRow, listSessionProjects, listSessionRows, type SessionRow } from "@nexo/store";
 import { NexoError, type Redactor } from "@nexo/telemetry";
 import { createStaticServer, SECURITY_HEADERS, sendError, sendJson } from "@nexo/web";
-import type { LoginResponse, ProjectsResponse, SessionItem, SessionListResponse, StatusResponse } from "../public/lib/types.ts";
+import type { LoginResponse, OpenIn, ProjectsResponse, SessionItem, SessionListResponse, StatusResponse } from "../public/lib/types.ts";
 import { clearedCookie, cookieToken, type RemoteAuth, sessionCookie } from "./auth.ts";
 import type { RemoteHub } from "./hub.ts";
 import { homeLabel } from "./render.ts";
@@ -44,8 +44,8 @@ export interface RemoteServerOptions {
 	/** One line per thing worth showing in the Mac's terminal. */
 	log?: (line: string) => void;
 	heartbeatMs?: number;
-	/** The pid of the live process holding a session directory's lock; tests pass a fake. */
-	lockHolder?: (sessionDir: string) => number | null;
+	/** Where the session in a directory is open, and by which pid; null when nothing has it open. Tests pass a fake. */
+	openIn?: (sessionDir: string) => { pid: number; openIn: OpenIn } | null;
 }
 
 export interface RemoteServer {
@@ -148,7 +148,7 @@ export async function startRemoteServer(options: RemoteServerOptions): Promise<R
 	const home = options.home ?? homedir();
 	const log = options.log ?? (() => {});
 	const heartbeatMs = options.heartbeatMs ?? HEARTBEAT_MS;
-	const lockHolder = options.lockHolder ?? sessionLockHolder;
+	const openInOf = options.openIn ?? sessionOpenIn;
 	const statics = createStaticServer(options.publicDir ?? DEFAULT_REMOTE_PUBLIC_DIR, "");
 	const streams = new Set<() => void>();
 	let allowedHosts = new Set<string>();
@@ -168,18 +168,24 @@ export async function startRemoteServer(options: RemoteServerOptions): Promise<R
 		if (!allowedHosts.has(host)) throw forbidden(`Origin "${origin}" is not allowed`, "Open the address nexo remote printed");
 	};
 
+	// Open here: by nexo remote for the phone, or by a terminal chat that shares it. Open elsewhere without sharing: locked.
 	const item = (row: SessionRow): SessionItem => {
-		const holder = hub.isOpen(row.id) ? null : lockHolder(row.dirPath);
+		const here = hub.isOpen(row.id);
+		const shared = hub.isShared(row.id);
+		const found = here ? null : openInOf(row.dirPath);
+		const elsewhere = found !== null && found.pid !== process.pid ? found.openIn : null;
 		return {
 			id: row.id,
-			title: redact(row.title),
+			title: redact(hub.title(row.id) || row.title),
 			cwd: redact(homeLabel(row.cwd, home)),
 			status: row.status,
 			turns: row.turns,
 			costUsd: row.costUsd,
 			updatedAt: row.updatedAt,
 			live: hub.live(row.id),
-			locked: holder !== null && holder !== process.pid,
+			openIn: here ? (shared ? "terminal" : "phone") : elsewhere,
+			shared,
+			locked: elsewhere !== null,
 		};
 	};
 
@@ -252,12 +258,24 @@ export async function startRemoteServer(options: RemoteServerOptions): Promise<R
 		const write = (text: string): void => {
 			if (!res.writableEnded && !res.destroyed) res.write(text);
 		};
+		let end = (): void => {
+			if (!res.writableEnded) res.end();
+		};
 		// Subscribing opens the session, so a lock conflict is still sent as a normal error before any header.
-		const sub = hub.subscribe(id, after, (eventId, event) => {
-			const chunk = frame(eventId, event);
-			if (ready) write(chunk);
-			else early.push(chunk);
-		});
+		const sub = hub.subscribe(
+			id,
+			after,
+			(eventId, event) => {
+				const chunk = frame(eventId, event);
+				if (ready) write(chunk);
+				else early.push(chunk);
+			},
+			// The session moved to a terminal, or the chat sharing it closed it: the page reloads it from where it is now.
+			(reason) => {
+				write(`data: ${JSON.stringify({ type: "reset", reason })}\n\n`);
+				end();
+			},
+		);
 		res.writeHead(200, { ...SECURITY_HEADERS, "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no" });
 		write("retry: 3000\n\n");
 		if (sub.reset) {
@@ -271,7 +289,7 @@ export async function startRemoteServer(options: RemoteServerOptions): Promise<R
 		for (const chunk of early.splice(0)) write(chunk);
 		const beat = setInterval(() => write(": ping\n\n"), heartbeatMs);
 		let ended = false;
-		const end = (): void => {
+		end = (): void => {
 			if (ended) return;
 			ended = true;
 			clearInterval(beat);
@@ -294,6 +312,7 @@ export async function startRemoteServer(options: RemoteServerOptions): Promise<R
 		switch (action) {
 			case "":
 				only(method, "GET", path);
+				await hub.settled(id);
 				sendJson(res, 200, hub.snapshot(id));
 				return;
 			case "turns": {
@@ -304,30 +323,31 @@ export async function startRemoteServer(options: RemoteServerOptions): Promise<R
 			}
 			case "events":
 				only(method, "GET", path);
+				await hub.settled(id);
 				stream(req, res, id, url);
 				return;
 			case "messages": {
 				only(method, "POST", path);
 				const body = await readJsonBody(req);
-				sendJson(res, 200, hub.send(id, isRecord(body) ? body.text : undefined));
+				sendJson(res, 200, await hub.send(id, isRecord(body) ? body.text : undefined));
 				return;
 			}
 			case "stop":
 				only(method, "POST", path);
 				req.resume();
-				sendJson(res, 200, hub.stop(id));
+				sendJson(res, 200, await hub.stop(id));
 				return;
 			case "answer": {
 				only(method, "POST", path);
 				const body = await readJsonBody(req);
-				hub.answer(id, body);
+				await hub.answer(id, body);
 				sendJson(res, 200, { ok: true });
 				return;
 			}
 			case "queue":
 				if (itemId === undefined) throw notFound(path);
 				only(method, "DELETE", path);
-				sendJson(res, 200, { queue: hub.removeQueued(id, itemId) });
+				sendJson(res, 200, { queue: await hub.removeQueued(id, itemId) });
 				return;
 			default:
 				throw notFound(path);

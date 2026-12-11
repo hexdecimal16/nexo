@@ -29,6 +29,8 @@ export class FakeSession implements HubSession {
 	costUsd = 0;
 	closed = false;
 	steerable = true;
+	/** Records a stopped turn, as a real session does, so its transcript lines count. */
+	recordOnAbort = false;
 	steered: string[] = [];
 	lines: TranscriptLine[] = [];
 	readonly calls: TurnCall[] = [];
@@ -51,7 +53,14 @@ export class FakeSession implements HubSession {
 					resolve({ status: "succeeded", costUsd: 0.01, model: { id: "fake-model" }, ...result });
 				},
 			};
-			options.signal?.addEventListener("abort", () => resolve({ status: "aborted", costUsd: 0, model: { id: "fake-model" } }), { once: true });
+			options.signal?.addEventListener(
+				"abort",
+				() => {
+					if (this.recordOnAbort) this.turns += 1;
+					resolve({ status: "aborted", costUsd: 0, model: { id: "fake-model" } });
+				},
+				{ once: true },
+			);
 			this.calls.push(call);
 		});
 	}
