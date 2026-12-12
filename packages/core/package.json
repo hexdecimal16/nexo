@@ -1,6 +1,6 @@
 {
   "name": "@nexo/core",
-  "version": "0.4.34",
+  "version": "0.4.35",
   "private": true,
   "type": "module",
   "exports": { ".": "./src/index.ts" },
@@ -8,14 +8,14 @@
     "@earendil-works/pi-agent-core": "1.8.0",
     "@earendil-works/pi-ai": "1.8.0",
     "@google/genai": "2.21.0",
-    "@nexo/mcp": "0.4.34",
-    "@nexo/memory": "0.4.34",
-    "@nexo/router": "0.4.34",
-    "@nexo/scorers": "0.4.34",
-    "@nexo/skills": "0.4.34",
-    "@nexo/store": "0.4.34",
-    "@nexo/telemetry": "0.4.34",
-    "@nexo/tools": "0.4.34",
+    "@nexo/mcp": "0.4.35",
+    "@nexo/memory": "0.4.35",
+    "@nexo/router": "0.4.35",
+    "@nexo/scorers": "0.4.35",
+    "@nexo/skills": "0.4.35",
+    "@nexo/store": "0.4.35",
+    "@nexo/telemetry": "0.4.35",
+    "@nexo/tools": "0.4.35",
     "typebox": "1.3.27"
   }
 }
