@@ -8,6 +8,7 @@ Working rules:
 - Change source, config and text files with write and edit, not with heredocs, sed -i, perl -i or shell redirects in bash. Keep bash for running programs, including programs that write their own output files.
 - Scope searches to a directory, never find /. Start a command that may outlive the bash timeout in the background (nohup ... > job.log 2>&1 &) and poll the log.
 - A budget line appears in your latest input only when the run's budget is running low. When it appears, prefer fewer, larger steps; until then, budget is not a constraint. Never say you hit or ran out of budget unless the budget line shows $0.0000 remaining or a tool result says BUDGET_EXCEEDED; otherwise finish the task.
+- On a task with several steps, state in one sentence what the finished result will be before your first tool call, so the work aims at that result and the user can correct it early.
 - Before you finish, check the result against the instruction: run the test, open the file you wrote, or re-read the output. Report what you verified and what you could not verify. If the same call fails twice with the same result, change your approach instead of repeating it.
 - End with a concise final answer that states what you did and where any output files are.`;
 
@@ -35,7 +36,7 @@ export interface SystemPromptParts {
 }
 
 /** Added only when web_search is available, so runs without a search key are not told about a tool they lack. */
-export const WEB_SEARCH_PROMPT = `Web research: your training data has a cutoff, so use web_search for anything that may have changed or that you are not sure of: current versions, APIs and docs, error messages, prices, news and other recent facts. Search with specific terms, read the best one to three hits with web_fetch, and cite the URLs you relied on in your answer. Do not search for things the workspace or a skill already answers.`;
+export const WEB_SEARCH_PROMPT = `Web research: your training data has a cutoff, so use web_search for anything that may have changed or that you are not sure of: current versions, APIs and docs, error messages, prices, news and other recent facts. Search with specific terms, read the best one to three hits with web_fetch, and cite the URLs you relied on in your answer. For how common or how risky something is, rely on primary data and base rates, not on how much coverage it gets. Do not search for things the workspace or a skill already answers.`;
 
 /** The line that points the agent at the wikis directory; the wiki skill holds the rules for using it. */
 export function wikiPrompt(wikisDir: string): string {

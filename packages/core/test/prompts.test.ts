@@ -10,6 +10,13 @@ describe("renderSystemPrompt", () => {
 		expect(text).not.toContain("{{workspace}}");
 		expect(text).toContain("Make independent tool calls in the same turn");
 		expect(text).toContain("Change source, config and text files with write and edit, not with heredocs");
+		expect(text).toContain("what the finished result will be before your first tool call");
+	});
+
+	it("adds the base-rate rule only when web search is available", () => {
+		const base = { systemPrompt: DEFAULT_SYSTEM_PROMPT, plannerPrompt: null, workspace: "/w", skillIndex: "" };
+		expect(renderSystemPrompt({ ...base, webSearch: true })).toContain("rely on primary data and base rates");
+		expect(renderSystemPrompt(base)).not.toContain("base rates");
 	});
 
 	it("puts project instructions before the memories, and adds nothing without them", () => {
