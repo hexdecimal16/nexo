@@ -356,13 +356,17 @@ export function createChatShare(options: { path: string; redact: (text: string) 
 		},
 		serverPid: () => serverPid,
 		async take(sessionId, onWaiting, signal) {
-			if (!(await this.ready(1500)) || !link) return false;
-			waitingTakes.set(sessionId, onWaiting);
+			// The link's socket does not keep the process alive, so a chat can quit while nexo remote runs. A command that
+			// has nothing else to wait on (`nexo --resume` before its chat opens) needs a timer that does, or Node exits mid-wait.
+			const alive = setInterval(() => {}, 60_000);
 			try {
+				if (!(await this.ready(1500)) || !link) return false;
+				waitingTakes.set(sessionId, onWaiting);
 				const value = await link.request({ t: "take", sessionId }, { timeoutMs: 0, ...(signal ? { signal } : {}) });
 				return isRecord(value) && value.released === true;
 			} finally {
 				waitingTakes.delete(sessionId);
+				clearInterval(alive);
 			}
 		},
 		close() {

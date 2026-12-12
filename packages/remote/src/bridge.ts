@@ -217,6 +217,8 @@ class ChatClient {
 	private readonly hub: RemoteHub;
 	private readonly link: BridgeLink;
 	private readonly shared = new Map<string, SharedLink>();
+	/** Aborted when the chat disconnects, which cancels a hand-over it was waiting for. */
+	private readonly gone = new AbortController();
 
 	constructor(socket: Socket, hub: RemoteHub, onGone: () => void) {
 		this.hub = hub;
@@ -224,6 +226,7 @@ class ChatClient {
 			onMessage: (message) => this.onMessage(message),
 			onRequest: (message) => this.onRequest(message),
 			onClose: () => {
+				this.gone.abort();
 				for (const [id, link] of this.shared) hub.detachShared(id, link);
 				this.shared.clear();
 				onGone();
@@ -305,7 +308,7 @@ class ChatClient {
 		if (message.t !== "take") throw new NexoError({ code: "INVALID_REQUEST", message: `Unknown request "${message.t.slice(0, 40)}"` });
 		const id = str(message.sessionId);
 		if (!SESSION_ID.test(id)) throw new NexoError({ code: "INVALID_REQUEST", message: "Not a session id" });
-		const released = await this.hub.release(id, () => this.link.send({ t: "take_waiting", sessionId: id }));
+		const released = await this.hub.release(id, () => this.link.send({ t: "take_waiting", sessionId: id }), this.gone.signal);
 		return { released };
 	}
 }

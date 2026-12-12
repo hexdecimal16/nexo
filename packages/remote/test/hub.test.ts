@@ -169,6 +169,31 @@ describe("RemoteHub", () => {
 		expect(items.find((item) => item.type === "turn_end")).toMatchObject({ stoppedFromPhone: false });
 	});
 
+	it("cancels a move when the terminal stops waiting, so the phone can use the session again", async () => {
+		const { hub, sessions } = makeHub();
+		hub.snapshot("PHONE1");
+		await hub.send("PHONE1", "long job");
+		const ac = new AbortController();
+		let waited = false;
+		const taking = hub.release(
+			"PHONE1",
+			() => {
+				waited = true;
+			},
+			ac.signal,
+		);
+		expect(waited).toBe(true);
+		expect(() => hub.send("PHONE1", "more")).toThrow(/moving to the Mac's terminal/);
+		ac.abort();
+		await expect(taking).resolves.toBe(false);
+		expect(await hub.send("PHONE1", "more")).toMatchObject({ result: "steered" });
+		sessions.get("PHONE1")?.calls[0]?.finish();
+		await tick();
+		expect(sessions.get("PHONE1")?.closed).toBe(false);
+		expect(hub.isOpen("PHONE1")).toBe(true);
+		expect(sessions.get("PHONE1")?.calls[1]?.text).toBe("more");
+	});
+
 	it("closes a session nothing needs after the idle time, releasing it for the terminal", async () => {
 		const { hub, sessions } = makeHub({ idleCloseMs: 20 });
 		hub.snapshot("IDLE");

@@ -259,6 +259,20 @@ function coalesceKey(event: RemoteEvent): string | null {
 	return null;
 }
 
+/** Resolves false when `done` settles, true when `signal` aborts first. */
+function waitOrAbort(done: Promise<void>, signal: AbortSignal | undefined): Promise<boolean> {
+	if (!signal) return done.then(() => false);
+	if (signal.aborted) return Promise.resolve(true);
+	return new Promise((resolve) => {
+		const onAbort = (): void => resolve(true);
+		signal.addEventListener("abort", onAbort, { once: true });
+		void done.then(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolve(false);
+		});
+	});
+}
+
 /** The message text of a request body: a non-empty string of at most MAX_MESSAGE_CHARS characters, trimmed. */
 export function messageText(value: unknown): string {
 	if (typeof value !== "string" || !value.trim()) throw new NexoError({ code: "INVALID_REQUEST", message: "The message is empty" });
@@ -295,6 +309,8 @@ class OpenSession {
 	private sharedPrompt: PendingPrompt | null = null;
 	/** Set while the session is handed to a terminal chat: no new turn starts, and it closes once its turn ends. */
 	moving = false;
+	/** Terminal chats waiting for the session to be handed over. */
+	takers = 0;
 	private readonly resets = new Map<HubListener, HubResetListener>();
 	private noTurnWaiters: (() => void)[] = [];
 	/** The first turn's message, which titles the session until it has a title of its own. */
@@ -1099,15 +1115,27 @@ export class RemoteHub {
 
 	/**
 	 * Hands a session nexo remote has open to a terminal chat that wants it. No new turn starts; a running one finishes
-	 * (`onWaiting` hears about it first); then the session closes here and its pages reload. False when it is not open here.
+	 * (`onWaiting` hears about it first); then the session closes here and its pages reload. False when it is not open
+	 * here, or when `signal` aborts first (the chat quit or gave up): the session then stays on the phone, usable again.
 	 */
-	async release(id: string, onWaiting?: () => void): Promise<boolean> {
+	async release(id: string, onWaiting?: () => void, signal?: AbortSignal): Promise<boolean> {
 		const entry = this.sessions.get(id);
-		if (!entry || entry.shared) return false;
+		if (!entry || entry.shared || signal?.aborted) return false;
 		entry.moving = true;
+		entry.takers += 1;
+		let cancelled = false;
 		if (entry.live().running) {
 			onWaiting?.();
-			await entry.untilNoTurn();
+			cancelled = await waitOrAbort(entry.untilNoTurn(), signal);
+		}
+		entry.takers -= 1;
+		if (cancelled) {
+			// No other terminal is waiting for it, so the phone can start turns in it again.
+			if (entry.takers === 0 && this.sessions.get(id) === entry) {
+				entry.moving = false;
+				this.ctx.log(`session ${shortId(id)} stays on the phone: the terminal stopped waiting for it`);
+			}
+			return false;
 		}
 		if (this.sessions.get(id) !== entry) return true;
 		if (!entry.closeNow()) {

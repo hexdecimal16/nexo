@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { RunResult, Session } from "@nexo/core";
@@ -8,6 +9,9 @@ import type { RemoteEvent } from "../public/lib/types.ts";
 import { bridgeSocketPath, startBridgeServer } from "../src/bridge.ts";
 import { type ChatShareHandlers, createChatShare } from "../src/share.ts";
 import { ev, makeHub, tick } from "./fakes.ts";
+
+/** share.ts, for a child process that waits on its own, as `nexo --resume` does before its chat opens. */
+const SHARE_URL = new URL("../src/share.ts", import.meta.url).href;
 
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => {
@@ -193,5 +197,68 @@ describe("the link between nexo remote and a terminal chat", () => {
 		expect(local?.closed).toBe(true);
 		expect(s.hub.isOpen("PHONE1")).toBe(false);
 		expect(resets).toEqual(["moved"]);
+	});
+
+	it("keeps a command that waits for the hand-over alive until it gets its answer", async () => {
+		const s = await setup({ connect: false });
+		s.hub.snapshot("PHONE1");
+		await s.hub.send("PHONE1", "long job");
+		const script = join(dirname(s.path), "take.mjs");
+		writeFileSync(
+			script,
+			[
+				`import { createChatShare } from ${JSON.stringify(SHARE_URL)};`,
+				"const share = createChatShare({ path: process.argv[2], redact: (text) => text, retryMs: 50 });",
+				'const released = await share.take(process.argv[3], () => process.stdout.write("waiting\\n"));',
+				"process.stdout.write(`released ${released}\\n`);",
+				"share.close();",
+			].join("\n"),
+		);
+		// A clean environment: the test runner's NODE_OPTIONS could keep the child alive and hide the bug.
+		const child = spawn(process.execPath, [script, s.path, "PHONE1"], { stdio: ["ignore", "pipe", "pipe"], env: { PATH: process.env.PATH ?? "" } });
+		cleanups.push(() => {
+			if (child.exitCode === null) child.kill();
+		});
+		let out = "";
+		child.stdout.on("data", (chunk) => {
+			out += String(chunk);
+		});
+		child.stderr.on("data", (chunk) => {
+			out += String(chunk);
+		});
+		const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
+		await until(() => out.includes("waiting"), 15000);
+		// 0.4.33 exited here with "unsettled top-level await", before nexo remote answered.
+		await tick(500);
+		expect(child.exitCode).toBeNull();
+		s.sessions.get("PHONE1")?.calls[0]?.finish();
+		expect(await exited).toBe(0);
+		expect(out).toContain("released true");
+	});
+
+	it("cancels the hand-over when the chat goes away, so the phone can use the session again", async () => {
+		const s = await setup({ connect: false });
+		s.hub.snapshot("PHONE1");
+		await s.hub.send("PHONE1", "long job");
+		let waited = false;
+		const taking = s.share.take("PHONE1", () => {
+			waited = true;
+		});
+		await until(() => waited);
+		expect(() => s.hub.send("PHONE1", "one more")).toThrow(/moving to the Mac's terminal/);
+		s.share.close();
+		await expect(taking).rejects.toMatchObject({ code: "CONFLICT" });
+		await until(() => {
+			try {
+				s.hub.send("PHONE1", "one more");
+				return true;
+			} catch {
+				return false;
+			}
+		});
+		s.sessions.get("PHONE1")?.calls[0]?.finish();
+		await tick(50);
+		expect(s.sessions.get("PHONE1")?.closed).toBe(false);
+		expect(s.hub.isOpen("PHONE1")).toBe(true);
 	});
 });
