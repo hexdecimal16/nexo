@@ -1,12 +1,12 @@
 {
   "name": "@nexo/web",
-  "version": "0.4.33",
+  "version": "0.4.34",
   "private": true,
   "type": "module",
   "exports": { ".": "./src/index.ts" },
   "dependencies": {
-    "@nexo/store": "0.4.33",
-    "@nexo/telemetry": "0.4.33",
-    "@nexo/tools": "0.4.33"
+    "@nexo/store": "0.4.34",
+    "@nexo/telemetry": "0.4.34",
+    "@nexo/tools": "0.4.34"
   }
 }
