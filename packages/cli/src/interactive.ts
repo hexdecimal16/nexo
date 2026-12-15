@@ -162,6 +162,7 @@ export async function interactiveCommand(args: string[], io: CliIO, options: Cli
 			settings,
 			db,
 			share,
+			logDirectory: paths.logs,
 			terminal: options.terminal,
 			signal: options.signal,
 			openSession: (prompter) => {

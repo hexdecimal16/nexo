@@ -1,7 +1,7 @@
 import { chmodSync, writeFileSync } from "node:fs";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
-import { Block, DynamicLine, MaskedInput, SafeMarkdown, SubagentLine, SubagentPanel, Ticker, ToolLine, ViewMode } from "../src/components.ts";
+import { Block, DynamicLine, LivePanel, MaskedInput, SafeMarkdown, SubagentLine, Ticker, ToolLine, ViewMode } from "../src/components.ts";
 import { SettingsScreen } from "../src/settings-screen.ts";
 import { markdownTheme } from "../src/theme.ts";
 import { KEY, until } from "./fake-terminal.ts";
@@ -151,12 +151,12 @@ describe("SubagentLine approvals", () => {
 	});
 });
 
-describe("SubagentPanel", () => {
+describe("LivePanel", () => {
 	const ticker = new Ticker();
 	const make = (n: number) => Array.from({ length: n }, (_, i) => new SubagentLine(`task ${i}`, 1, ticker, `t${i} · faux/fast`));
 
 	it("never renders more rows than its budget, collapsing finished rows and counting the overflow", () => {
-		const panel = new SubagentPanel(() => 6);
+		const panel = new LivePanel(() => 6);
 		const lines = make(10);
 		for (const line of lines) {
 			line.toolStarted("web_fetch(https://example.com)");
@@ -166,13 +166,13 @@ describe("SubagentPanel", () => {
 		lines[1]?.finish("succeeded", 0.01);
 		const out = panel.render(80).join("\n");
 		expect(panel.render(80).length).toBeLessThanOrEqual(6);
-		expect(out).toContain("2 subagents finished");
+		expect(out).toContain("2 finished");
 		expect(out).toContain("… +5 more running");
 		expect(out).not.toContain("web_fetch");
 	});
 
 	it("shows every row in full when they fit, and hands rows over in start order", () => {
-		const panel = new SubagentPanel(() => 40);
+		const panel = new LivePanel(() => 40);
 		const lines = make(3);
 		for (const line of lines) panel.add(line);
 		lines[1]?.toolStarted("bash(ls)");
@@ -180,7 +180,24 @@ describe("SubagentPanel", () => {
 		expect(panel.anyRunning).toBe(true);
 		for (const line of lines) line.finish("succeeded", 0);
 		expect(panel.anyRunning).toBe(false);
-		expect(panel.takeFinished()).toEqual(lines);
+		expect(panel.takeAll()).toEqual(lines);
 		expect(panel.render(80)).toEqual([]);
+	});
+
+	it("keeps parallel tool calls in call order and collapses them to one line each when short on rows", () => {
+		const view = new ViewMode();
+		const panel = new LivePanel(() => 8);
+		const tools = Array.from({ length: 6 }, (_, i) => new ToolLine(`read(f${i}.txt)`, `read(f${i}.txt)`, ticker, view));
+		for (const tool of tools) panel.add(tool);
+		tools[3]?.finish(false, 4, "a\nb\nc");
+		const out = panel.render(80);
+		expect(out.length).toBeLessThanOrEqual(8);
+		expect(out.join("\n")).toContain("1 finished");
+		expect(out.join("\n")).not.toContain("read(f3.txt)");
+		for (const tool of tools) tool.finish(false, 4, "a\nb\nc");
+		expect(panel.anyRunning).toBe(false);
+		const taken = panel.takeAll();
+		expect(taken).toEqual(tools);
+		expect(taken.flatMap((row) => row.render(80)).join("\n")).toContain("⎿ a");
 	});
 });

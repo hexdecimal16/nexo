@@ -1,4 +1,4 @@
-import { type Component, Container, CURSOR_MARKER, type Focusable, Markdown, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { type Component, Container, CURSOR_MARKER, type Focusable, Markdown, type MarkdownTheme, Marked, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { duration, escapeControl, oneLine, previewLines, resultLines, usd } from "./text.ts";
 import { style } from "./theme.ts";
 
@@ -28,6 +28,92 @@ export class SafeContainer extends Container {
 export class SafeMarkdown extends Markdown {
 	override render(width: number): string[] {
 		return fitLines(super.render(width), width);
+	}
+}
+
+const blockLexer = new Marked();
+
+/**
+ * `text` without a table it ends with that is still being written, and that table's rows so far; `rows` is null when
+ * nothing is held. A table is complete once a blank line or another block follows it.
+ */
+export function holdOpenTable(text: string): { text: string; rows: number | null } {
+	if (!text.includes("|")) return { text, rows: null };
+	const tokens = blockLexer.lexer(text);
+	const last = tokens[tokens.length - 1] as { type?: string; raw?: string; rows?: unknown[] } | undefined;
+	if (last?.type !== "table" || !last.raw || !text.endsWith(last.raw)) return { text, rows: null };
+	return { text: text.slice(0, text.length - last.raw.length), rows: last.rows?.length ?? 0 };
+}
+
+/**
+ * The answer while it streams: markdown, except that a table still being written shows as one line counting its rows.
+ * A table's column widths change with its rows, and once its top has scrolled off the screen the main-screen renderer
+ * can only redraw it by clearing the scrollback; held back, it is drawn once, complete. `finish()` ends the stream.
+ */
+export class StreamingMarkdown implements Component {
+	private readonly markdown: SafeMarkdown;
+	private text = "";
+	private shown = "";
+	private open = true;
+	/** Rows so far of the table held back at the end of the text; null when none is. */
+	private heldRows: number | null = null;
+	constructor(theme: MarkdownTheme) {
+		this.markdown = new SafeMarkdown("", 0, 1, theme);
+	}
+	/** The answer so far, already redacted and control-escaped. */
+	setText(text: string): void {
+		this.text = text;
+		this.update();
+	}
+	/** The answer is complete (the model called a tool, thought again, or the turn ended): a held table is drawn. */
+	finish(): void {
+		if (!this.open) return;
+		this.open = false;
+		this.update();
+	}
+	private update(): void {
+		const held = this.open ? holdOpenTable(this.text) : { text: this.text, rows: null };
+		this.heldRows = held.rows;
+		if (held.text === this.shown) return;
+		this.shown = held.text;
+		this.markdown.setText(held.text);
+	}
+	render(width: number): string[] {
+		const lines = this.markdown.render(width);
+		const rows = this.heldRows;
+		if (rows === null) return lines;
+		const note = rows === 0 ? "writing a table…" : `writing a table · ${rows} row${rows === 1 ? "" : "s"} so far…`;
+		return [...(lines.length > 0 ? lines : [""]), truncateToWidth(style.gray(note), width)];
+	}
+	invalidate(): void {
+		this.markdown.invalidate();
+	}
+}
+
+/**
+ * The conversation. Components that still change (the streaming answer, the thinking block) are marked live, and
+ * `liveStart` says on which line the first of them began in the last render: only those lines may change once they
+ * have scrolled off the screen (see ChatScreen).
+ */
+export class ChatLog extends Container {
+	private readonly live = new Set<Component>();
+	liveStart: number | null = null;
+	setLive(component: Component, live: boolean): void {
+		if (live) this.live.add(component);
+		else this.live.delete(component);
+	}
+	override clear(): void {
+		super.clear();
+		this.live.clear();
+	}
+	override render(width: number): string[] {
+		const lines: string[] = [];
+		this.liveStart = null;
+		for (const child of this.children) {
+			if (this.liveStart === null && this.live.has(child)) this.liveStart = lines.length;
+			for (const line of child.render(width)) lines.push(line);
+		}
+		return lines;
 	}
 }
 
@@ -101,23 +187,31 @@ export class ViewMode {
 	verbose = false;
 }
 
-/** `● tool(args)` with a spinner while running, then `✓`/`✗`, duration and a short result preview, or everything when verbose. */
+/**
+ * `● tool(args)` with a spinner while running, then `✓`/`✗`, duration and a short result preview, or everything when
+ * verbose. It runs in the live panel and moves into the chat once every call of its step is done.
+ */
 export class ToolLine implements Component {
 	private state: LineState = "running";
-	private durationMs = 0;
+	/** Null for a call replayed from a resumed session: the transcript keeps no timing. */
+	private durationMs: number | null = null;
 	private preview: string[] = [];
 	private output: string[] = [];
+	/** Why the call ran without asking, shown under it. */
+	private approval = "";
 	private readonly summary: string;
 	private readonly fullSummary: string;
 	private readonly ticker: Ticker;
 	private readonly view: ViewMode;
+	/** The header line only, for when the live panel is short on rows. */
+	compact = false;
 	constructor(summary: string, fullSummary: string, ticker: Ticker, view: ViewMode) {
 		this.summary = summary;
 		this.fullSummary = fullSummary;
 		this.ticker = ticker;
 		this.view = view;
 	}
-	finish(isError: boolean, durationMs: number, output: string): void {
+	finish(isError: boolean, durationMs: number | null, output: string): void {
 		this.state = isError ? "error" : "ok";
 		this.durationMs = durationMs;
 		this.preview = previewLines(output);
@@ -127,15 +221,25 @@ export class ToolLine implements Component {
 	interrupt(): void {
 		if (this.state === "running") this.state = "error";
 	}
+	get running(): boolean {
+		return this.state === "running";
+	}
+	/** Shows why the policy let the call run without asking (already redacted and control-escaped). */
+	approved(reason: string): void {
+		this.approval = reason;
+	}
 	render(width: number): string[] {
 		const mark = this.state === "running" ? style.cyan(this.ticker.spinner) : this.state === "ok" ? style.green("✓") : style.red("✗");
-		const tail = this.state === "running" ? "" : style.gray(` ${duration(this.durationMs)}`);
+		const tail = this.state === "running" || this.durationMs === null ? "" : style.gray(` ${duration(this.durationMs)}`);
+		const head = truncateToWidth(`${mark} ${style.bold(this.summary)}${tail}`, width);
+		if (this.compact) return [head];
+		const approval = this.approval ? [truncateToWidth(style.gray(`    auto-allowed: ${this.approval}`), width)] : [];
 		if (!this.view.verbose) {
-			const lines = ["", truncateToWidth(`${mark} ${style.bold(this.summary)}${tail}`, width)];
+			const lines = ["", head];
 			this.preview.forEach((line, i) => {
 				lines.push(truncateToWidth(style.gray(`${i === 0 ? "  ⎿ " : "    "}${line}`), width));
 			});
-			return lines;
+			return lines.concat(approval);
 		}
 		const lines = [""];
 		wrapTextWithAnsi(`${style.bold(this.fullSummary)}${tail}`, Math.max(1, width - 2)).forEach((w, i) => {
@@ -146,7 +250,7 @@ export class ToolLine implements Component {
 				lines.push(truncateToWidth(style.gray(`${i === 0 && j === 0 ? "  ⎿ " : "    "}${w}`), width));
 			});
 		});
-		return lines;
+		return lines.concat(approval);
 	}
 	invalidate(): void {}
 }
@@ -156,19 +260,31 @@ export const THINKING_TAIL_LINES = 4;
 const THINKING_INDENT = "    ";
 
 /**
- * The model's reasoning before or between its answer and tool calls: a spinner and `thinking… 3.2s` while it streams,
- * then `✻ thought for 9.1s`. Its latest lines show in gray italics, or all of them when verbose; `**step titles**` are bold.
+ * The model's reasoning before or between its answer and tool calls. While it streams: a spinner, `thinking… 3.2s` and
+ * its latest lines in gray italics. Once done, as on the phone, one line: `✻ thought for 9.1s · 12 lines`. The verbose
+ * view (the ctrl+o transcript) shows every line under the head; `**step titles**` are bold.
  */
 export class ThinkingBlock implements Component {
 	private text = "";
 	private endedAt: number | null = null;
 	private readonly startedAt = Date.now();
+	/** False for a block replayed from a resumed session: the transcript keeps no timing, so it reads `✻ thought`. */
+	private measured = true;
 	private wrapped: { text: string; width: number; lines: string[] } | null = null;
+	private counted: { text: string; count: number } | null = null;
 	private readonly ticker: Ticker;
 	private readonly view: ViewMode;
 	constructor(ticker: Ticker, view: ViewMode) {
 		this.ticker = ticker;
 		this.view = view;
+	}
+	/** A finished block from a resumed session's transcript (text already redacted and control-escaped). */
+	static replayed(text: string, ticker: Ticker, view: ViewMode): ThinkingBlock {
+		const block = new ThinkingBlock(ticker, view);
+		block.setText(text);
+		block.measured = false;
+		block.finish();
+		return block;
 	}
 	/** The thinking so far, already redacted and control-escaped (newlines kept). */
 	setText(text: string): void {
@@ -179,14 +295,28 @@ export class ThinkingBlock implements Component {
 		this.endedAt ??= Date.now();
 	}
 	render(width: number): string[] {
+		const elapsed = duration((this.endedAt ?? Date.now()) - this.startedAt);
+		if (this.endedAt !== null) {
+			const head = style.gray(this.measured ? `✻ thought for ${elapsed}` : "✻ thought");
+			if (!this.view.verbose) {
+				const count = this.lineCount();
+				return ["", truncateToWidth(head + (count > 0 ? style.gray(` · ${count} line${count === 1 ? "" : "s"}`) : ""), width)];
+			}
+			return ["", truncateToWidth(head, width), ...this.bodyLines(Math.max(1, width - THINKING_INDENT.length)).map((line) => this.bodyLine(line, width))];
+		}
 		const body = this.bodyLines(Math.max(1, width - THINKING_INDENT.length));
 		const hidden = this.view.verbose ? 0 : Math.max(0, body.length - THINKING_TAIL_LINES);
-		const elapsed = duration((this.endedAt ?? Date.now()) - this.startedAt);
-		const head = this.endedAt === null ? `${style.cyan(this.ticker.spinner)} ${style.gray(`thinking… ${elapsed}`)}` : style.gray(`✻ thought for ${elapsed}`);
+		const head = `${style.cyan(this.ticker.spinner)} ${style.gray(`thinking… ${elapsed}`)}`;
 		const more = hidden > 0 ? style.gray(` · ${hidden} earlier line${hidden === 1 ? "" : "s"} (ctrl+o to expand)`) : "";
-		const lines = ["", truncateToWidth(head + more, width)];
-		for (const line of body.slice(hidden)) lines.push(truncateToWidth(style.gray(style.italic(THINKING_INDENT + line)), width));
-		return lines;
+		return ["", truncateToWidth(head + more, width), ...body.slice(hidden).map((line) => this.bodyLine(line, width))];
+	}
+	private bodyLine(line: string, width: number): string {
+		return truncateToWidth(style.gray(style.italic(THINKING_INDENT + line)), width);
+	}
+	/** Non-blank lines of the thinking, unwrapped, as the phone counts them. */
+	private lineCount(): number {
+		if (this.counted?.text !== this.text) this.counted = { text: this.text, count: this.text.split("\n").filter((line) => line.trim()).length };
+		return this.counted.count;
 	}
 	/** Non-blank lines wrapped to the width; cached because the ticker re-renders the block many times a second. */
 	private bodyLines(width: number): string[] {
@@ -282,49 +412,62 @@ export class SubagentLine implements Component {
 	invalidate(): void {}
 }
 
+/** A row of the live panel: a tool call or a subagent. */
+export interface LiveRow extends Component {
+	readonly running: boolean;
+	/** One line only, for when the panel is short on rows. */
+	compact: boolean;
+}
+
 /**
- * The subagents of the running fan-out, pinned below the chat. Their rows animate (spinner, elapsed time), and the
- * main-screen renderer clears scrollback and redraws everything whenever a line above the viewport changes, so live rows
- * must never sit in the chat where new output can push them off screen. Finished rows wait here until the whole wave is
- * done and are then moved into the chat in one go (see `takeFinished`), where they never change again. The panel never
- * renders more than `maxRows()` lines: first finished rows collapse into one line, then running rows go one line each,
- * then the rest are counted.
+ * The tool calls and subagents of the running step, pinned below the chat. Their rows animate (spinner, elapsed time)
+ * and grow when they finish, and the main-screen renderer clears scrollback and redraws everything whenever a line
+ * above the screen changes, so rows that still change must never sit in the chat where new output can push them off
+ * screen. Finished rows wait here until every row is done and are then moved into the chat in one go, in start order
+ * (see `takeAll`), where they never change again. The panel never renders more than `maxRows()` lines: first finished
+ * rows collapse into one line, then running rows go one line each, then the rest are counted.
  */
-export class SubagentPanel implements Component {
-	private readonly lines: SubagentLine[] = [];
+export class LivePanel implements Component {
+	private readonly rows: LiveRow[] = [];
 	private readonly maxRows: () => number;
 	constructor(maxRows: () => number) {
 		this.maxRows = maxRows;
 	}
-	add(line: SubagentLine): void {
-		this.lines.push(line);
+	add(row: LiveRow): void {
+		this.rows.push(row);
 	}
 	get anyRunning(): boolean {
-		return this.lines.some((line) => line.running);
+		return this.rows.some((row) => row.running);
 	}
 	/** Removes and returns every row, in start order, expanded for the chat. */
-	takeFinished(): SubagentLine[] {
-		const taken = this.lines.splice(0);
-		for (const line of taken) line.compact = false;
+	takeAll(): LiveRow[] {
+		const taken = this.rows.splice(0);
+		for (const row of taken) row.compact = false;
 		return taken;
 	}
 	clear(): void {
-		this.lines.length = 0;
+		this.rows.length = 0;
+	}
+	/** Every row in full, whatever the budget: for the ctrl+o transcript. */
+	renderAll(width: number): string[] {
+		for (const row of this.rows) row.compact = false;
+		const lines = this.rows.flatMap((row) => row.render(width));
+		if (lines.length > 0 && lines[0] !== "") lines.unshift("");
+		return lines;
 	}
 	render(width: number): string[] {
-		if (this.lines.length === 0) return [];
+		if (this.rows.length === 0) return [];
 		const budget = Math.max(3, this.maxRows());
-		for (const line of this.lines) line.compact = false;
-		const full = [""].concat(...this.lines.map((line) => line.render(width)));
+		const full = this.renderAll(width);
 		if (full.length <= budget) return full;
-		const running = this.lines.filter((line) => line.running);
-		const done = this.lines.length - running.length;
+		const running = this.rows.filter((row) => row.running);
+		const done = this.rows.length - running.length;
 		const out = [""];
-		if (done > 0) out.push(truncateToWidth(style.gray(`  ↳ ${done} subagent${done === 1 ? "" : "s"} finished`), width));
-		for (const line of running) line.compact = true;
+		if (done > 0) out.push(truncateToWidth(style.gray(`  ↳ ${done} finished`), width));
+		for (const row of running) row.compact = true;
 		const room = budget - out.length;
 		const shown = running.length <= room ? running : running.slice(0, Math.max(0, room - 1));
-		for (const line of shown) out.push(...line.render(width));
+		for (const row of shown) out.push(...row.render(width));
 		const hidden = running.length - shown.length;
 		if (hidden > 0) out.push(truncateToWidth(style.gray(`  ↳ … +${hidden} more running`), width));
 		return out;

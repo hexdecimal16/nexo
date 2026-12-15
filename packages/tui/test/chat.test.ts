@@ -1,9 +1,13 @@
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import { dispatcher } from "../../core/test/helpers.ts";
 import { restoreTerminal } from "../src/index.ts";
 import { KEY, until } from "./fake-terminal.ts";
 import { makeHarness, startHarness, submit } from "./helpers.ts";
+
+const ENTER_ALT = "\x1b[?1049h";
+const EXIT_ALT = "\x1b[?1049l";
 
 describe("chat screen", () => {
 	it("shows a neutral opening footer until the session exists", async () => {
@@ -84,7 +88,7 @@ describe("chat screen", () => {
 		await h.done;
 	});
 
-	it("expands every tool line to its full arguments and output on ctrl+o", async () => {
+	it("shows every tool line's full arguments and output in the ctrl+o transcript, and comes back without a redraw", async () => {
 		const h = await startHarness({ workspace: "." });
 		const { writeFileSync } = await import("node:fs");
 		const name = `${"long-name-".repeat(10)}END.txt`;
@@ -97,29 +101,41 @@ describe("chat screen", () => {
 		expect(h.terminal.output()).not.toContain("END.txt");
 		h.terminal.send(KEY.ctrlO);
 		await until(() => {
-			expect(h.terminal.output()).toContain("row 10");
-			expect(h.terminal.output()).toContain("END.txt");
+			const raw = h.terminal.raw();
+			expect(raw).toContain(ENTER_ALT);
+			const transcript = stripTerminalSequences(raw.slice(raw.lastIndexOf(ENTER_ALT)));
+			expect(transcript).toContain("row 10");
+			expect(transcript).toContain("END.txt");
 		});
+		h.terminal.send(KEY.ctrlO);
+		await until(() => expect(h.terminal.raw()).toContain(EXIT_ALT));
+		// The chat comes back as the terminal kept it: nothing clears the screen or the scrollback.
+		expect(h.terminal.raw()).not.toContain("\x1b[3J");
+		const before = h.terminal.writes.length;
+		h.terminal.type("still here");
+		await until(() => expect(stripTerminalSequences(h.terminal.writes.slice(before).join(""))).toContain("still here"));
+		h.terminal.send(KEY.ctrlC);
 		h.terminal.send(KEY.ctrlD);
 		await h.done;
 	});
 
-	it("toggles on a kitty ctrl+o press and ignores its release", async () => {
+	it("opens and closes the transcript on kitty ctrl+o presses and ignores their releases", async () => {
 		const h = await startHarness({ workspace: "." });
 		const { writeFileSync } = await import("node:fs");
 		writeFileSync(`${h.cwd}/rows.txt`, Array.from({ length: 10 }, (_, i) => `row ${i + 1}`).join("\n"));
 		h.faux.setResponses([fauxAssistantMessage([fauxToolCall("read", { path: "rows.txt" })]), fauxAssistantMessage("read it")]);
 		submit(h.terminal, "read rows");
 		await until(() => !h.session().running && h.session().turns === 1);
+		const count = (sequence: string): number => h.terminal.raw().split(sequence).length - 1;
 		h.terminal.send(KEY.ctrlOPress);
 		h.terminal.send(KEY.ctrlORelease);
 		await new Promise((r) => setTimeout(r, 100));
-		expect(h.terminal.screen()).toContain("row 10");
+		expect([count(ENTER_ALT), count(EXIT_ALT)]).toEqual([1, 0]);
+		expect(stripTerminalSequences(h.terminal.raw().slice(h.terminal.raw().lastIndexOf(ENTER_ALT)))).toContain("row 10");
 		h.terminal.send(KEY.ctrlOPress);
 		h.terminal.send(KEY.ctrlORelease);
 		await new Promise((r) => setTimeout(r, 100));
-		expect(h.terminal.screen()).not.toContain("row 10");
-		expect(h.terminal.screen()).toContain("more lines (ctrl+o to expand)");
+		expect([count(ENTER_ALT), count(EXIT_ALT)]).toEqual([1, 1]);
 		h.terminal.send(KEY.ctrlD);
 		await h.done;
 	});
@@ -368,7 +384,9 @@ describe("chat screen extras", () => {
 			const out = h.terminal.output();
 			expect(out).toContain("earlier question");
 			expect(out).toContain("Let me look.");
-			expect(out).toContain("● read(x.txt)");
+			// x.txt does not exist: the call replays as the failed call it was, with its error under it.
+			expect(out).toMatch(/✗ read\(x\.txt\)/);
+			expect(out).not.toContain("● read");
 			expect(out).toContain("Earlier answer.");
 			expect(out).toContain("resumed after 1 turn");
 		});

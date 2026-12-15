@@ -44,6 +44,10 @@ export interface HarnessOptions {
 	resume?: string;
 	/** Terminal width (default 100). */
 	columns?: number;
+	/** Terminal height (default 40). */
+	rows?: number;
+	/** How the faux provider streams: tokens per second and characters per delta (default: everything at once). */
+	streaming?: { tokensPerSecond?: number; tokenSize?: { min?: number; max?: number } };
 	/** `--workspace` for a new session (resolved against the cwd); without it each turn works in its run folder. */
 	workspace?: string;
 	/** Reuse the home, cwd and db of an earlier harness. */
@@ -59,13 +63,13 @@ export function makeHarness(options: HarnessOptions = {}): Omit<Harness, "done">
 		mkdirSync(join(cwd, ".nexo"), { recursive: true });
 		writeFileSync(join(cwd, ".nexo", "config.json"), `${JSON.stringify(options.projectConfig, null, 2)}\n`);
 	}
-	const faux = fauxProvider({ models: FAUX_MODELS });
+	const faux = fauxProvider({ models: FAUX_MODELS, ...options.streaming });
 	const models = createModels();
 	models.setProvider(faux.provider);
 	const overrides = options.overrides ?? (options.userConfig ? undefined : FAUX_ROLES);
 	const settings = createSettings({ paths, cwd, env: {}, models, overrides });
 	const db = openDb(paths.db);
-	const terminal = new FakeTerminal(options.columns ?? 100);
+	const terminal = new FakeTerminal(options.columns ?? 100, options.rows ?? 40);
 	let opened: Session | null = null;
 
 	const depsFor = (prompter: Prompter): SessionDeps => {

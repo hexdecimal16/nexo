@@ -11,6 +11,7 @@ import {
 	ProcessTerminal,
 	setCapabilityOverrides,
 	type Terminal,
+	TuiAltScreen,
 	TuiMainScreen,
 } from "@earendil-works/pi-tui";
 import { type EngineEvent, listSessions, projectRoots, type RunResult, type Session, type Settings } from "@nexo/core";
@@ -21,7 +22,8 @@ import { describeSessionRule, type Prompter } from "@nexo/tools";
 import { createApprovalPrompter } from "./approvals.ts";
 import type { ChatShare, ShareSource } from "./share.ts";
 import { helpText, isSkillCommand, parseSlashCommand, SLASH_COMMANDS, skillSlashCommands } from "./commands.ts";
-import { Block, DynamicLine, QueuedList, SafeContainer, SafeMarkdown, SubagentLine, SubagentPanel, ThinkingBlock, Ticker, ToolLine, ViewMode } from "./components.ts";
+import { ChatScreen } from "./chat-screen.ts";
+import { Block, ChatLog, DynamicLine, LivePanel, QueuedList, SafeContainer, SafeMarkdown, StreamingMarkdown, SubagentLine, ThinkingBlock, Ticker, ToolLine, ViewMode } from "./components.ts";
 import { createAutocompleteProvider } from "./file-autocomplete.ts";
 import { ImageAttachments, readClipboardImage, withImageLabels } from "./image-attachments.ts";
 import { createSessionPickerScreen, type SessionChoice } from "./session-picker.ts";
@@ -86,6 +88,11 @@ export interface InteractiveOptions {
 	 * caller also wraps the prompter it passes as `SessionDeps.prompter` with the share's, so approvals reach the phone.
 	 */
 	share?: ChatShare;
+	/**
+	 * Where pi-tui writes `pi-tui-debug.log` (the reason for each full redraw, only with PI_TUI_DEBUG_REDRAW=1) and
+	 * `pi-tui-crash.log`. Without it the debug log is off and the crash log goes to the OS temp directory.
+	 */
+	logDirectory?: string;
 }
 
 const DOUBLE_CTRL_C_MS = 1000;
@@ -98,37 +105,40 @@ const OPENING_PAINT_MS = 30;
 const EXIT_TIMEOUT_MS = 5000;
 
 /** Started TUIs, so `restoreTerminal` can stop them from a crash handler. */
-const activeTuis = new Set<TuiMainScreen>();
+const activeTuis = new Set<TuiMainScreen | TuiAltScreen>();
 
 /** Starts a TUI that `restoreTerminal` puts back on exit or crash. */
-export function startTui(tui: TuiMainScreen): void {
+export function startTui(tui: TuiMainScreen | TuiAltScreen): void {
 	// Links render as "text (url)": an OSC 8 hyperlink would hide the real target behind the text.
 	setCapabilityOverrides({ hyperlinks: false });
 	activeTuis.add(tui);
 	tui.start();
 }
 
-export function stopTui(tui: TuiMainScreen): void {
+export function stopTui(tui: TuiMainScreen | TuiAltScreen, options?: { preserveScreen?: boolean }): void {
 	if (!activeTuis.delete(tui)) return;
-	tui.stop();
+	tui.stop(options);
 }
 
 /**
  * Restores the terminal (raw mode off, cursor shown, keyboard protocol popped) for every TUI this package started.
  * Synchronous and safe to call more than once; meant for the CLI's `exit`, `uncaughtException` and
- * `unhandledRejection` handlers. The package installs no process handlers itself.
+ * `unhandledRejection` handlers. The package installs no process handlers itself. The newest goes first, so the
+ * ctrl+o transcript leaves the alternate screen before the chat below it moves the cursor past its output.
  */
 export function restoreTerminal(): void {
-	for (const tui of [...activeTuis]) {
+	for (const tui of [...activeTuis].reverse()) {
 		activeTuis.delete(tui);
 		try {
-			tui.stop();
+			tui.stop(tui instanceof TuiAltScreen ? { preserveScreen: true } : undefined);
 		} catch {
 			// Best effort: the terminal may already be gone.
 		}
 	}
 }
 const TICK_MS = 80;
+/** Output of a replayed tool call whose result was never recorded. */
+const NO_RESULT = "no result was recorded: the turn stopped first";
 
 type Screen = "chat" | "approval" | "settings" | "picker";
 
@@ -166,11 +176,13 @@ class InteractiveApp {
 	private readonly options: InteractiveOptions;
 	private readonly settings: Settings;
 	private readonly terminal: Terminal;
-	private readonly tui: TuiMainScreen;
-	private readonly chat = new Container();
+	private readonly tui: ChatScreen;
+	private readonly chat = new ChatLog();
 	private readonly status = new Container();
-	/** Running subagents, pinned between the chat and the loader so their animation never happens above the viewport. */
-	private readonly subagentPanel = new SubagentPanel(() => Math.floor(this.terminal.rows / 2));
+	/** The running step's tool calls and subagents, pinned between the chat and the loader so they never change above the screen. */
+	private readonly livePanel = new LivePanel(() => Math.floor(this.terminal.rows / 2));
+	/** The ctrl+o transcript on the alternate screen, while it is open; the chat's TUI is stopped meanwhile. */
+	private transcript: TuiAltScreen | null = null;
 	private readonly slot = new Container();
 	private readonly editor: Editor;
 	private readonly ticker = new Ticker();
@@ -204,7 +216,7 @@ class InteractiveApp {
 	private lastTurnApprovalCost = 0;
 	/** Footer text for the latest turn's scores, e.g. `score 0.82 ✓`; null when nothing scored it. */
 	private lastScore: string | null = null;
-	private currentText: { component: SafeMarkdown; text: string } | null = null;
+	private currentText: { component: StreamingMarkdown; text: string } | null = null;
 	/** The root run's thinking block while the model thinks; any other root-run event ends it. */
 	private currentThinking: { component: ThinkingBlock; text: string } | null = null;
 	/** Each running subagent's last thinking lines, for the latest line on its row. */
@@ -238,7 +250,8 @@ class InteractiveApp {
 		this.settings = options.settings;
 		this.terminal = options.terminal ?? new ProcessTerminal();
 		this.now = options.now ?? Date.now;
-		this.tui = new TuiMainScreen(this.terminal);
+		this.tui = new ChatScreen(this.terminal, undefined, options.logDirectory);
+		this.tui.liveStart = () => this.chat.liveStart;
 		this.editor = new Editor(this.tui, editorTheme);
 		this.editor.borderColor = (border) => (this.shellMode() ? shellBorder(border) : editorTheme.borderColor(border));
 		this.editor.onSubmit = (text) => this.onSubmit(text);
@@ -249,7 +262,7 @@ class InteractiveApp {
 		);
 		const root = new SafeContainer();
 		root.addChild(this.chat);
-		root.addChild(this.subagentPanel);
+		root.addChild(this.livePanel);
 		root.addChild(this.status);
 		root.addChild(this.queueView);
 		root.addChild(this.slot);
@@ -320,6 +333,7 @@ class InteractiveApp {
 	 */
 	private async shutdown(code: number): Promise<number> {
 		this.exiting = true;
+		this.closeTranscript();
 		this.turnAbort?.abort();
 		let timer: NodeJS.Timeout | undefined;
 		try {
@@ -357,6 +371,8 @@ class InteractiveApp {
 
 	/** Swaps the editor for an approval box; the editor keeps its draft and comes back when the returned function runs. */
 	private showApproval(box: Component): () => void {
+		// The question is asked in the chat, so the transcript closes for it.
+		this.closeTranscript();
 		this.screen = "approval";
 		this.slot.clear();
 		this.slot.addChild(box);
@@ -412,23 +428,43 @@ class InteractiveApp {
 		};
 	}
 
-	/** Replays a resumed conversation: user messages, assistant text and tool calls. */
+	/**
+	 * Replays a resumed conversation the way it looked live: user messages, collapsed thinking, assistant text, and tool
+	 * calls with ✓/✗ and their output preview. The transcript keeps no timing, so nothing shows a duration. Everything
+	 * is redacted, as the live events are.
+	 */
 	private renderTranscript(lines: readonly TranscriptLine[]): void {
+		const redact = (text: string): string => this.settings.redact(text);
+		/** Calls whose result line has not been seen yet, by tool call id. */
+		const open = new Map<string, ToolLine>();
 		for (const line of lines) {
 			if (line.type === "compaction") {
 				this.say(line.summary ? "── earlier turns summarized ──" : "── conversation cleared ──");
 				continue;
 			}
-			const message = line.message as { role?: string; content?: unknown };
+			const message = line.message as { role?: string; content?: unknown; toolCallId?: unknown; isError?: unknown };
 			if (message.role === "user") {
 				this.add(new Block(escapeControlKeepLines(textOf(message.content)), style.dim, "› "));
 			} else if (message.role === "assistant" && Array.isArray(message.content)) {
-				for (const block of message.content as { type?: string; text?: string; name?: string; arguments?: unknown }[]) {
-					if (block.type === "text" && block.text) this.add(new SafeMarkdown(escapeControlKeepLines(block.text), 0, 1, markdownTheme));
-					else if (block.type === "toolCall") this.add(new Block(`● ${toolSummary(block.name ?? "tool", block.arguments)}`, style.gray));
+				for (const block of message.content as { type?: string; text?: string; thinking?: string; id?: string; name?: string; arguments?: unknown }[]) {
+					if (block.type === "thinking" && block.thinking?.trim()) {
+						this.add(ThinkingBlock.replayed(escapeControlKeepLines(redact(block.thinking)), this.ticker, this.view));
+					} else if (block.type === "text" && block.text) {
+						this.add(new SafeMarkdown(escapeControlKeepLines(redact(block.text)), 0, 1, markdownTheme));
+					} else if (block.type === "toolCall") {
+						const name = block.name ?? "tool";
+						const tool = new ToolLine(redact(toolSummary(name, block.arguments)), redact(toolSummary(name, block.arguments, Number.POSITIVE_INFINITY)), this.ticker, this.view);
+						if (block.id) open.set(block.id, tool);
+						else tool.finish(true, null, NO_RESULT);
+						this.add(tool);
+					}
 				}
+			} else if (message.role === "toolResult" && typeof message.toolCallId === "string") {
+				open.get(message.toolCallId)?.finish(message.isError === true, null, redact(textOf(message.content)));
+				open.delete(message.toolCallId);
 			}
 		}
+		for (const tool of open.values()) tool.finish(true, null, NO_RESULT);
 	}
 
 	private refreshDefaults(): void {
@@ -527,8 +563,7 @@ class InteractiveApp {
 		}
 		if (matchesKey(data, "ctrl+o") && this.screen === "chat") {
 			if (isKeyRepeat(data)) return { consume: true };
-			this.view.verbose = !this.view.verbose;
-			this.tui.requestRender(true);
+			this.openTranscript();
 			return { consume: true };
 		}
 		if (matchesKey(data, "ctrl+v") && this.screen === "chat" && this.session) {
@@ -729,9 +764,9 @@ class InteractiveApp {
 			this.stopTicker();
 			for (const line of this.tools.values()) line.interrupt();
 			for (const line of this.subagents.values()) line.interrupt();
-			this.flushSubagents();
+			this.flushLive();
 			this.endThinking();
-			this.currentText = null;
+			this.endText();
 		}
 		shared?.ended(result, this.phoneReturned);
 		this.phoneReturned = [];
@@ -792,10 +827,11 @@ class InteractiveApp {
 				}
 				if (!this.currentThinking) {
 					// The answer after the thinking streams into a new block below it.
-					this.currentText = null;
+					this.endText();
 					const component = new ThinkingBlock(this.ticker, this.view);
 					this.currentThinking = { component, text: "" };
 					this.chat.addChild(component);
+					this.chat.setLive(component, true);
 				}
 				this.currentThinking.text += event.delta;
 				this.currentThinking.component.setText(escapeControlKeepLines(this.settings.redact(this.currentThinking.text)));
@@ -809,16 +845,17 @@ class InteractiveApp {
 					this.queueChanged();
 				}
 				// The reply to it streams into a new block below the message.
-				this.currentText = null;
+				this.endText();
 				this.chat.addChild(new Block(escapeControlKeepLines(event.text), style.dim, "› "));
 				break;
 			}
 			case "text_delta": {
 				if (event.depth !== 0) return;
 				if (!this.currentText) {
-					const component = new SafeMarkdown("", 0, 1, markdownTheme);
+					const component = new StreamingMarkdown(markdownTheme);
 					this.currentText = { component, text: "" };
 					this.chat.addChild(component);
+					this.chat.setLive(component, true);
 				}
 				this.currentText.text += event.delta;
 				this.currentText.component.setText(escapeControlKeepLines(this.settings.redact(this.currentText.text)));
@@ -830,10 +867,10 @@ class InteractiveApp {
 					this.subagents.get(event.runId)?.toolStarted(toolSummary(event.toolName, event.args, 50));
 					return;
 				}
-				this.currentText = null;
+				this.endText();
 				const line = new ToolLine(toolSummary(event.toolName, event.args), toolSummary(event.toolName, event.args, Number.POSITIVE_INFINITY), this.ticker, this.view);
 				this.tools.set(event.toolCallId, line);
-				this.chat.addChild(line);
+				this.livePanel.add(line);
 				break;
 			}
 			case "tool_end": {
@@ -843,6 +880,7 @@ class InteractiveApp {
 				}
 				this.tools.get(event.toolCallId)?.finish(event.isError, event.durationMs, event.output);
 				this.tools.delete(event.toolCallId);
+				if (!this.livePanel.anyRunning) this.flushLive();
 				break;
 			}
 			case "run_start": {
@@ -852,7 +890,7 @@ class InteractiveApp {
 				}
 				const line = new SubagentLine(escapeControl(oneLine(event.instruction, 60)), event.depth, this.ticker, escapeControl(`${event.taskId ?? event.runId.slice(-6)} · ${event.model}`));
 				this.subagents.set(event.runId, line);
-				this.subagentPanel.add(line);
+				this.livePanel.add(line);
 				break;
 			}
 			case "run_end": {
@@ -860,7 +898,7 @@ class InteractiveApp {
 				this.subagents.get(event.runId)?.finish(event.status, event.costUsd, event.error ? escapeControl(`${event.error.code}: ${oneLine(event.error.message, 120)}`) : "");
 				this.subagents.delete(event.runId);
 				this.subagentThinking.delete(event.runId);
-				if (!this.subagentPanel.anyRunning) this.flushSubagents();
+				if (!this.livePanel.anyRunning) this.flushLive();
 				break;
 			}
 			case "llm_end":
@@ -869,7 +907,7 @@ class InteractiveApp {
 				break;
 			case "escalation": {
 				if (event.depth !== 0) return;
-				this.currentText = null;
+				this.endText();
 				if (event.applied) this.liveModel = { model: event.model, effort: event.effort };
 				const why = `${event.trigger}: ${escapeControl(oneLine(event.reason, 120))}`;
 				this.chat.addChild(
@@ -885,12 +923,16 @@ class InteractiveApp {
 					this.subagents.get(event.runId)?.approved(escapeControl(oneLine(event.reason, 160)));
 					break;
 				}
-				this.chat.addChild(new Block(`auto-allowed: ${escapeControl(oneLine(event.reason, 160))}`, style.gray, "    "));
+				// The reason shows under its call, which waits in the live panel; without one it goes into the chat.
+				const reason = escapeControl(oneLine(event.reason, 160));
+				const tool = this.tools.get(event.toolCallId);
+				if (tool) tool.approved(reason);
+				else this.chat.addChild(new Block(`auto-allowed: ${reason}`, style.gray, "    "));
 				break;
 			}
 			case "escalation_failed": {
 				if (event.depth !== 0) return;
-				this.currentText = null;
+				this.endText();
 				this.liveModel = { model: event.model, effort: event.effort };
 				const error = `[${escapeControl(oneLine(event.error.code, 40))}] ${escapeControl(oneLine(event.error.message, 120))}`;
 				this.chat.addChild(new Block(`✗ s2 continuation failed ${error}; kept the previous answer`, style.red, "  "));
@@ -898,18 +940,18 @@ class InteractiveApp {
 			}
 			case "score": {
 				if (event.depth !== 0) return;
-				this.currentText = null;
+				this.endText();
 				this.chat.addChild(new Block(`score ${escapeControl(oneLine(event.scorer, 60))}: ${scoreVerdict(event)}`, style.gray, "  "));
 				break;
 			}
 			case "loop_extended": {
-				this.currentText = null;
+				this.endText();
 				const who = event.by === "user" ? "you allowed" : "the decision model allowed";
 				this.chat.addChild(new Block(`tool-call cap reached after ${event.calls} calls; ${who} more (new cap ${event.limit})${event.by === "decider" && event.reason ? ` — ${escapeControl(oneLine(event.reason, 160))}` : ""}`, style.gray, "  "));
 				break;
 			}
 			case "loop_guard": {
-				this.currentText = null;
+				this.endText();
 				const what =
 					event.kind === "max_tool_calls"
 						? `tool-call cap reached (${event.limit} calls); the agent was asked to clean up and report`
@@ -919,11 +961,11 @@ class InteractiveApp {
 			}
 			case "context_trim":
 				if (event.depth !== 0) return;
-				this.currentText = null;
+				this.endText();
 				this.chat.addChild(new Block(`context nearly full: cleared ${event.cleared} old tool outputs (~${event.tokensBefore} → ~${event.tokensAfter} tokens)`, style.gray, "  "));
 				break;
 			case "compaction_start":
-				this.currentText = null;
+				this.endText();
 				this.chat.addChild(new Block("compacting earlier turns…", style.gray, "  "));
 				break;
 			case "compaction_end":
@@ -935,15 +977,82 @@ class InteractiveApp {
 		this.tui.requestRender();
 	}
 
-	/** Stops the root run's thinking clock; its block stays in the chat as `thought for …`. */
+	/** Stops the root run's thinking clock; its block stays in the chat as one `thought for …` line. */
 	private endThinking(): void {
-		this.currentThinking?.component.finish();
+		const block = this.currentThinking?.component;
+		if (!block) return;
+		block.finish();
+		this.chat.setLive(block, false);
 		this.currentThinking = null;
 	}
 
-	/** Moves the finished fan-out from the live panel into the chat, where its rows stay frozen. */
-	private flushSubagents(): void {
-		for (const line of this.subagentPanel.takeFinished()) this.chat.addChild(line);
+	/** Ends the streaming answer: a table it was writing is drawn, and later text starts a new block. */
+	private endText(): void {
+		const text = this.currentText?.component;
+		if (!text) return;
+		text.finish();
+		this.chat.setLive(text, false);
+		this.currentText = null;
+	}
+
+	/** Moves the finished step (tool calls and subagents) from the live panel into the chat, where its rows stay frozen. */
+	private flushLive(): void {
+		for (const row of this.livePanel.takeAll()) this.chat.addChild(row);
+	}
+
+	// The ctrl+o transcript
+
+	/**
+	 * Shows the whole session on the alternate screen with every thinking block and tool output expanded, scrollable and
+	 * following new output while a turn runs. The chat's TUI stops meanwhile, so the main screen and its scrollback stay
+	 * exactly as they were; closing switches back without redrawing them.
+	 */
+	private openTranscript(): void {
+		if (this.transcript) return;
+		const pager = new TuiAltScreen(this.terminal, undefined, this.options.logDirectory);
+		const root = new SafeContainer();
+		root.addChild(this.chat);
+		root.addChild({ render: (width) => this.livePanel.renderAll(width), invalidate: () => {} });
+		root.addChild(new DynamicLine(() => ""));
+		root.addChild(
+			new DynamicLine(() =>
+				style.gray(`── transcript${this.running ? " · nexo is working" : ""} · esc, q or ctrl+o back to the chat · ↑↓ pgup pgdn or the mouse wheel to scroll ──`),
+			),
+		);
+		pager.addChild(root);
+		pager.addInputListener((data) => this.onTranscriptKey(pager, data));
+		this.view.verbose = true;
+		this.tui.stop({ preserveScreen: true });
+		this.transcript = pager;
+		this.tui.follower = pager;
+		startTui(pager);
+	}
+
+	/** Back to the chat, which the terminal restores as it was; only what changed meanwhile is drawn. */
+	private closeTranscript(): void {
+		const pager = this.transcript;
+		if (!pager) return;
+		this.transcript = null;
+		this.tui.follower = null;
+		stopTui(pager, { preserveScreen: true });
+		this.view.verbose = false;
+		this.tui.start();
+		// Render requests made while it was stopped leave pi-tui's pending flag set; renderNow clears it.
+		this.tui.renderNow();
+	}
+
+	/** Keys the transcript's own scrolling (page keys, wheel, search) leaves over. */
+	private onTranscriptKey(pager: TuiAltScreen, data: string): { consume: boolean } | undefined {
+		if (isKeyRelease(data)) return undefined;
+		// While its search box has focus, typed keys are the search's.
+		if (pager.getFocusedComponent()) return undefined;
+		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+o") || matchesKey(data, "ctrl+c") || data === "q") {
+			if (!isKeyRepeat(data)) this.closeTranscript();
+		} else if (matchesKey(data, "up")) pager.scrollBy(-1);
+		else if (matchesKey(data, "down")) pager.scrollBy(1);
+		else if (matchesKey(data, "home")) pager.scrollToTop();
+		else if (matchesKey(data, "end")) pager.scrollToBottom();
+		return { consume: true };
 	}
 
 	private startTicker(): void {
@@ -1273,7 +1382,7 @@ class InteractiveApp {
 		this.liveModel = null;
 		this.tools.clear();
 		this.subagents.clear();
-		this.subagentPanel.clear();
+		this.livePanel.clear();
 		this.editor.setAutocompleteProvider(createAutocompleteProvider([...SLASH_COMMANDS, ...skillSlashCommands(next.skills())], next.cwd));
 		this.chat.clear();
 		// The footer's default model is the one the resumed session opened with.
