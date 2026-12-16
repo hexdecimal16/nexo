@@ -925,6 +925,8 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			target: () => esc.active.model,
 			budget,
 			onTrim: (trim) => emit({ type: "context_trim", runId, depth, ...trim }),
+			toolCalls: () => ({ used: loopGuard.callCount, cap: loopGuard.limit, canExtend: loopGuard.canExtend }),
+			capNoticeShare: config.loop.capNoticeShare,
 		});
 		const steering = new Steering((text) => emit({ type: "steer_injected", runId, depth, text: deps.redact(text) }));
 

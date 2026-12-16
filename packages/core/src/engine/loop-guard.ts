@@ -17,6 +17,16 @@ export interface LoopLimits {
 	cleanupCalls?: number;
 }
 
+/**
+ * The tool-call line for the agent's next request once `share` of the cap or less is left, else null (share 0, or no
+ * cap). The cap is a hard stop the agent cannot see otherwise, so near it the agent learns to keep finished work saved
+ * instead of being cut off mid-change. It names the limit without asking the agent to stop early.
+ */
+export function capNoticeLine(used: number, cap: number, canExtend: boolean, share: number): string | null {
+	if (share <= 0 || cap <= 0 || cap - used > share * cap) return null;
+	return `Tool calls: ${used} of ${cap} used. At ${cap} the run ${canExtend ? "stops unless it is extended" : "stops"}, so keep finished work saved and be ready to report what is done and what remains.`;
+}
+
 /** A tool call the guard blocked. */
 export interface LoopBlock {
 	/** What the model sees as the call's result. */

@@ -11,7 +11,7 @@ const bash = (command: string) => fauxAssistantMessage([fauxToolCall("bash", { c
 
 describe("loop guard defaults", () => {
 	it("ships a cap, a repeat limit and a verification line in the prompt", () => {
-		expect(DEFAULT_CONFIG.loop).toEqual({ maxToolCalls: 200, repeatLimit: 3, extendBy: 100, maxExtensions: 2, cleanupCalls: 10 });
+		expect(DEFAULT_CONFIG.loop).toEqual({ maxToolCalls: 200, repeatLimit: 3, extendBy: 100, maxExtensions: 2, cleanupCalls: 10, capNoticeShare: 0 });
 		expect(DEFAULT_SYSTEM_PROMPT).toContain("check the result against the instruction");
 	});
 });

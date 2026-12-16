@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { RunBudget } from "../src/cost/budget.ts";
 import { ContextShaper } from "../src/engine/context-shaper.ts";
 import { CLEARED_TOOL_OUTPUT } from "../src/engine/context-trim.ts";
-import { LoopGuard, stableJson } from "../src/engine/loop-guard.ts";
+import { capNoticeLine, LoopGuard, stableJson } from "../src/engine/loop-guard.ts";
 import { RunCost } from "../src/engine/run-cost.ts";
 import { Steering } from "../src/engine/steering.ts";
 
@@ -114,6 +114,21 @@ describe("RunCost", () => {
 
 describe("ContextShaper", () => {
 	const big = (n: number) => `${n}`.padEnd(500, "x");
+
+	it("shows the tool-call count on the latest message once the cap is near, and never with a share of 0", () => {
+		expect(capNoticeLine(150, 200, true, 0.2)).toBeNull();
+		expect(capNoticeLine(160, 200, true, 0.2)).toContain("Tool calls: 160 of 200 used. At 200 the run stops unless it is extended");
+		expect(capNoticeLine(390, 400, false, 0.2)).toContain("At 400 the run stops, so");
+		expect(capNoticeLine(199, 200, true, 0)).toBeNull();
+		expect(capNoticeLine(5, 0, false, 0.2)).toBeNull();
+		const calls = { used: 170, cap: 200, canExtend: true };
+		const shaper = new ContextShaper({ estimateTokens: () => 0, compactAt: 0.5, target: () => model, budget: new RunBudget(1), onTrim: () => {}, toolCalls: () => calls, capNoticeShare: 0.2 });
+		const shaped = shaper.shape([toolResult("a"), toolResult("b")]);
+		expect(JSON.stringify(shaped[1])).toContain("[nexo] Tool calls: 170 of 200 used.");
+		expect(JSON.stringify(shaped[0])).not.toContain("Tool calls");
+		calls.used = 100;
+		expect(JSON.stringify(shaper.shape([toolResult("a")]))).not.toContain("Tool calls");
+	});
 
 	it("clears all but the newest tool outputs near the context window and reports each new trim once", () => {
 		const onTrim = vi.fn();

@@ -178,6 +178,12 @@ const SETTING_LIST: readonly Omit<SettingDefinition, "group">[] = [
 		type: { kind: "number", integer: true, min: 0 },
 	},
 	{
+		key: "loop.capNoticeShare",
+		label: "Tool-call cap notice",
+		description: "Share of the tool-call cap left (0 to 1) at which the agent is shown how many calls it has used, so it saves finished work before the cap; 0 = never",
+		type: { kind: "number", integer: false, min: 0, max: 1 },
+	},
+	{
 		key: "spawn.maxParallelSubagents",
 		label: "Parallel subagents",
 		description: "Most subagents one run may have working at the same time",

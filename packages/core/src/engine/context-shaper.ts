@@ -2,6 +2,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { lowBudgetLine, type RunBudget } from "../cost/budget.ts";
 import { clearFirstToolResults, countToolResults, limitImages } from "./context-trim.ts";
+import { capNoticeLine } from "./loop-guard.ts";
 import { foreignToolCallsAsText, withBudgetLine } from "./messages.ts";
 
 /** Tool results that stay in full when a request near the context window clears older ones. */
@@ -28,13 +29,17 @@ export interface ContextShaperDeps {
 	budget: RunBudget;
 	/** Called when a request clears more tool outputs than any earlier one. */
 	onTrim: (trim: ContextTrim) => void;
+	/** The run's tool calls so far against its cap (the loop guard), for the cap notice. */
+	toolCalls?: () => { used: number; cap: number; canExtend: boolean };
+	/** `loop.capNoticeShare`: share of the cap left at which the notice is shown; 0 or absent never shows it. */
+	capNoticeShare?: number;
 }
 
 /**
  * Rewrites the messages of each request in a run (pi's `transformContext`); the agent's own history is left as it is.
  * In order: clears old tool outputs once the request nears the context window (compaction runs only before a turn's
  * first request, so this is the mid-turn relief), drops old images, sends other models' tool calls as text to a Google
- * target, and adds the budget line once the budget runs low.
+ * target, adds the budget line once the budget runs low, and the tool-call count once the cap is near (`loop.capNoticeShare`).
  */
 export class ContextShaper {
 	private readonly deps: ContextShaperDeps;
@@ -69,6 +74,9 @@ export class ContextShaper {
 		current = limitImages(current).messages;
 		current = foreignToolCallsAsText(current, target());
 		const note = lowBudgetLine(budget);
-		return note ? withBudgetLine(current, note) : current;
+		if (note) current = withBudgetLine(current, note);
+		const calls = this.deps.toolCalls?.();
+		const capNote = calls ? capNoticeLine(calls.used, calls.cap, calls.canExtend, this.deps.capNoticeShare ?? 0) : null;
+		return capNote ? withBudgetLine(current, capNote) : current;
 	}
 }

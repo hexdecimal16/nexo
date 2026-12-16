@@ -291,6 +291,7 @@ describe("config settings", () => {
 			"session.reuseCodexSession",
 			"loop.maxToolCalls",
 			"loop.repeatLimit",
+			"loop.capNoticeShare",
 			"spawn.maxParallelSubagents",
 			"learning.enabled",
 			"learning.perJobUsd",

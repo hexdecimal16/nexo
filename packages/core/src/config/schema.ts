@@ -146,6 +146,8 @@ export const ConfigSchema = Type.Object(
 				extendBy: Type.Integer({ minimum: 0 }),
 				maxExtensions: Type.Integer({ minimum: 0 }),
 				cleanupCalls: Type.Integer({ minimum: 0 }),
+				/** Share of the tool-call cap left at which each request shows the agent its tool-call count (0 = never). */
+				capNoticeShare: Type.Number({ minimum: 0, maximum: 1 }),
 			},
 			{ additionalProperties: false },
 		),
@@ -287,7 +289,7 @@ export const DEFAULT_CONFIG: Omit<NexoConfig, "models"> = {
 		estimateOutputTokens: 4096,
 	},
 	session: { compactAt: 0.8, compactAtBudgetShare: 0.2, reuseKiroSession: true, reuseAgySession: true, reuseCodexSession: true },
-	loop: { maxToolCalls: 200, repeatLimit: 3, extendBy: 100, maxExtensions: 2, cleanupCalls: 10 },
+	loop: { maxToolCalls: 200, repeatLimit: 3, extendBy: 100, maxExtensions: 2, cleanupCalls: 10, capNoticeShare: 0 },
 	spawn: { maxParallelSubagents: 4, maxDepth: 4, plannerPrompt: false },
 	instructions: [],
 	skills: { dirs: ["$NEXO_HOME/skills", "./.nexo/skills"], pins: {} },
