@@ -1,6 +1,7 @@
 import { Worker } from "node:worker_threads";
 import { NexoError } from "@nexo/telemetry";
 import { Value } from "typebox/value";
+import { changedProtected } from "./protect.ts";
 import type { Scorer, ScoreResult } from "./types.ts";
 
 /** Command output kept per scorer run, in characters; the log file keeps the head up to this size. */
@@ -48,11 +49,18 @@ export interface CommandScorerOptions {
 	command: string;
 	timeoutMs: number;
 	run: CommandRunner;
+	/** Paths the check protects, relative to the workspace, with their fingerprints from before the run (`snapshotProtected`). */
+	protect?: { paths: readonly string[]; baseline: ReadonlyMap<string, string> };
 }
+
+/** Most changed files a protect failure names. */
+const MAX_NAMED_CHANGES = 20;
 
 /**
  * Runs the command in the run's workspace through `run`. Exit code 0 passes; the output tail is the rationale and the
  * (capped) output is written to `scores/<name>.log`. A timeout or abort throws SCORER_FAILED: a hung check gives no verdict.
+ * With `protect`, a run that changed a protected file fails the check before it runs, because a change must not modify
+ * the check that judges it.
  */
 export function commandScorer(options: CommandScorerOptions): Scorer {
 	return {
@@ -61,6 +69,14 @@ export function commandScorer(options: CommandScorerOptions): Scorer {
 		type: "command",
 		score: async (input, signal) => {
 			if (signal.aborted) throw new NexoError({ code: "SCORER_FAILED", message: `Scorer ${options.name} was aborted` });
+			if (options.protect) {
+				const changed = changedProtected(input.workspace, options.protect.paths, options.protect.baseline);
+				if (changed.length > 0) {
+					const named = changed.slice(0, MAX_NAMED_CHANGES).join(", ");
+					const more = changed.length > MAX_NAMED_CHANGES ? ` and ${changed.length - MAX_NAMED_CHANGES} more` : "";
+					return pass(false, `The run changed files this check protects: ${named}${more}. Restore them: a change must not modify the check that judges it.`, { details: { protectedChanged: changed } });
+				}
+			}
 			const outcome = await options.run({ command: options.command, cwd: input.workspace, timeoutMs: options.timeoutMs, signal });
 			const capped = outcome.output.length > MAX_COMMAND_OUTPUT_CHARS ? outcome.output.slice(0, MAX_COMMAND_OUTPUT_CHARS) : outcome.output;
 			const output = outcome.truncated || capped.length < outcome.output.length ? `${capped}\n[output truncated]` : capped;

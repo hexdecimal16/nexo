@@ -196,6 +196,12 @@ const SETTING_LIST: readonly Omit<SettingDefinition, "group">[] = [
 		type: { kind: "scorerToggle" },
 	},
 	{
+		key: "scoring.checkRetries",
+		label: "Check retries",
+		description: "Times failed deterministic checks (command, regex, contains, json_schema scorers) go back to the same model before an escalation to S2; 0 escalates at once",
+		type: { kind: "number", integer: true, min: 0, max: 10 },
+	},
+	{
 		key: "models.reflector",
 		label: "Model reflector",
 		description: "Model that writes lessons after a run: s1, s2 or provider/model-id",

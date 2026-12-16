@@ -234,6 +234,15 @@ describe("deterministic scorers", () => {
 		expect(readFileSync(join(result.runDir as string, "scores", "round-0", "has-file.log"), "utf8")).toContain("$ test -f out.txt");
 	});
 
+	it("fails a command scorer whose protected files the run changed, comparing against the workspace before the first step", async () => {
+		const env = judgeEnv({ config: { scoring: { scorers: [{ kind: "command", name: "checks", command: "bash check.sh", protect: ["check.sh"] }] } } });
+		route(env, [fauxAssistantMessage([fauxToolCall("write", { path: "check.sh", content: "exit 0" })]), fauxAssistantMessage("Done."), fauxAssistantMessage("Still done.")]);
+		const result = await createEngine(env.deps).run({ instruction: "Make the checks pass" });
+		const first = listScores(env.deps.db, result.trajectoryId as string).find((s) => s.round === 0);
+		expect(first).toMatchObject({ scorerName: "checks", status: "ok", passed: false, details: { protectedChanged: ["check.sh"] } });
+		expect(first?.rationale).toContain("must not modify the check that judges it");
+	});
+
 	it("stores command scorer output redacted", async () => {
 		const secret = "sk-ant-abcdefghijklmnopqrstuvwxyz0123";
 		const env = judgeEnv({ config: { scoring: { scorers: [{ kind: "command", name: "leaky", command: `echo ${secret}` }] } } });

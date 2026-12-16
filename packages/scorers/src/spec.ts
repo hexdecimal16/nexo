@@ -11,7 +11,14 @@ export const MAX_REGEX_PATTERN_CHARS = 1000;
 
 export const ScorerSpecSchema = Type.Union([
 	Type.Object(
-		{ kind: Type.Literal("command"), name: Name, command: Type.String({ minLength: 1 }), timeoutMs: Type.Optional(Type.Integer({ minimum: 100 })) },
+		{
+			kind: Type.Literal("command"),
+			name: Name,
+			command: Type.String({ minLength: 1 }),
+			timeoutMs: Type.Optional(Type.Integer({ minimum: 100 })),
+			/** Files or directories, relative to the workspace, that the run must not change; a change fails the check without running it. */
+			protect: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 100 })),
+		},
 		{ additionalProperties: false },
 	),
 	Type.Object({ kind: Type.Literal("json_schema"), name: Name, schema: Type.Object({}, { additionalProperties: true }) }, { additionalProperties: false }),

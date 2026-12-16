@@ -19,7 +19,10 @@ export const JUDGE_MODELS: FauxModelDefinition[] = [
 
 /** makeEnv with the judge models registered. */
 export function judgeEnv(options: Parameters<typeof makeEnv>[0] = {}): TestEnv {
-	return makeEnv({ ...options, extraModels: JUDGE_MODELS });
+	// Most scoring tests cover escalation, which same-model check retries (scoring.checkRetries) come before; a test that
+	// covers the retries sets checkRetries itself.
+	const scoring = { checkRetries: 0, ...options.config?.scoring };
+	return makeEnv({ ...options, config: { ...options.config, scoring }, extraModels: JUDGE_MODELS });
 }
 
 export function verdict(score: number, rationale = "Looks complete."): string {

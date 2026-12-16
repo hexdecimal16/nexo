@@ -23,7 +23,8 @@ export type SpanKind =
 	| "decision"
 	| "decision_call"
 	| "embedding_call"
-	| "problem_report";
+	| "problem_report"
+	| "check_retry";
 
 export type SpanStatus = "running" | "ok" | "error";
 

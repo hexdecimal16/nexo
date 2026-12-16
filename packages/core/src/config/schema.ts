@@ -88,6 +88,8 @@ export const ConfigSchema = Type.Object(
 				rubric: ArtifactSource("judge_rubric"),
 				passThreshold: Type.Number({ minimum: 0, maximum: 1 }),
 				commandTimeoutMs: Type.Integer({ minimum: 100 }),
+				/** Times failed deterministic checks go back to the same model before an escalation to S2; 0 escalates at once. */
+				checkRetries: Type.Integer({ minimum: 0, maximum: 10 }),
 				subagents: Type.Boolean(),
 				/** Set by loadConfig: "project" when ./.nexo/config.json supplied `scorers`. A value in a config file is ignored. */
 				scorersOrigin: Type.Optional(Type.Union([Type.Literal("user"), Type.Literal("project")])),
@@ -272,6 +274,7 @@ export const DEFAULT_CONFIG: Omit<NexoConfig, "models"> = {
 		rubric: "artifact:judge_rubric",
 		passThreshold: 0.6,
 		commandTimeoutMs: 120_000,
+		checkRetries: 2,
 		subagents: false,
 	},
 	budgets: {

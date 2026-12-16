@@ -79,8 +79,8 @@ import { RunTrace, saveImages } from "./run-trace.ts";
 import { Steering } from "./steering.ts";
 import type { ChargedCallDeps } from "../learn/caller.ts";
 import { activePlaybook, emptyMemoryContext, playbookSection, retrieveRunMemories, type RunMemoryContext, skillAppendix } from "../learn/context.ts";
-import { continuationPrompt, scoredInstruction } from "../scoring/continuation.ts";
-import { planScoring, runScoringRound, runSelfCheck, type ScoringDeps, summarizeSpans } from "../scoring/runner.ts";
+import { checkRetryPrompt, continuationPrompt, scoredInstruction } from "../scoring/continuation.ts";
+import { planScoring, runScoringRound, runSelfCheck, type ScoringDeps, snapshotPlanProtected, summarizeSpans } from "../scoring/runner.ts";
 import { judgeFamilyWarnings } from "../scoring/sources.ts";
 
 export { TOOL_END_PREVIEW_CHARS } from "./run-trace.ts";
@@ -529,6 +529,8 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 	let latestScores: ScoreRow[] = [];
 	// The scorers are fixed before the run starts, so the agent cannot change them by editing a scorer file.
 	const plan = planScoring(env, skill, depth, workspace);
+	/** What the command scorers' protected files looked like before the agent's first step; filled in just before it. */
+	let protectBaseline: ReadonlyMap<string, ReadonlyMap<string, string>> = new Map();
 	/** The skill's active playbook when the run starts with `--skill` (spec §6), snapshotted with the run's artifacts. */
 	const startPlaybook = skill ? getActiveArtifact(db, "playbook", skill.name) : undefined;
 	const startPlaybookSection = skill && startPlaybook?.content.trim() ? playbookSection(skill.name, listPlaybookItems(db, skill.name)) : "";
@@ -1046,6 +1048,8 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 		if (input.signal?.aborted) {
 			status = "aborted";
 		} else {
+			// After the workspace is set up (files carried over from the previous turn), before the agent can change anything.
+			protectBaseline = snapshotPlanProtected(plan, workspace);
 			await drive(request.instruction, request.images);
 			// An answer that points the user at files they cannot rely on (a provider's temp folder, this turn's scratch
 			// workspace, a path that is not there) goes back to the agent once, to put them where they belong.
@@ -1084,7 +1088,10 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 					rubric: artifacts.rubric,
 					generators: () => esc.generators(),
 					signal: input.signal,
+					protectBaseline,
 				};
+				/** Same-model retries used on failed deterministic checks (`scoring.checkRetries`). */
+				let checkRetries = 0;
 				for (let round = 0; status === "succeeded" && !input.signal?.aborted; round++) {
 					const scoreInput = {
 						runId,
@@ -1108,6 +1115,33 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 					});
 					const first = signals[0];
 					if (!first || input.signal?.aborted) break;
+					// Failed deterministic checks go back to the model that wrote the answer first, up to scoring.checkRetries
+					// times: their output says what to fix, so a stronger model is only worth its cost once those retries run out.
+					const failedChecks = latestScores.filter((r) => r.scorerKind === "deterministic" && r.status === "ok" && r.passed === false);
+					if (failedChecks.length > 0 && checkRetries < config.scoring.checkRetries) {
+						checkRetries++;
+						const kept: { output: string; status: RunStatus; error: ErrorPayload | null } = { output, status, error };
+						const failedNames = failedChecks.map((r) => r.scorerName);
+						const retrySpan = recorder.start({ kind: "check_retry", name: failedNames.join(","), parentSpanId: rootSpan, attrs: { attempt: checkRetries, of: config.scoring.checkRetries, failed: failedNames, round } });
+						let retryError: ErrorPayload | null = null;
+						try {
+							await drive(checkRetryPrompt(failedChecks, checkRetries, config.scoring.checkRetries));
+							// drive() updates status and error; the casts undo the narrowing from the loop condition.
+							const ended = status as RunStatus;
+							if ((ended === "failed" || ended === "budget_exceeded") && !input.signal?.aborted) {
+								retryError = deps.redact((error as ErrorPayload | null) ?? { code: "INTERNAL", message: `check retry ended ${ended}`, retryable: false });
+								logger.warn("check retry failed; keeping the previous answer", { status: ended, error: retryError });
+								output = kept.output;
+								status = kept.status;
+								error = kept.error;
+								budgetExceeded = false;
+							}
+						} finally {
+							recorder.finish(retrySpan, { status: retryError ? "error" : "ok", attrs: retryError ? { error: { code: retryError.code, message: retryError.message } } : {} });
+						}
+						if (retryError) break;
+						continue;
+					}
 					const combined: EscalationSignal = { trigger: first.trigger, reason: signals.map((x) => x.reason).join("; ") };
 					// A continuation that fails or runs out of budget keeps the answer that was scored, and the model that wrote it;
 					// an abort still aborts the run.

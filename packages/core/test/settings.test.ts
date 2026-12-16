@@ -299,6 +299,7 @@ describe("config settings", () => {
 			"memory.holdout",
 			"models.judge",
 			"scoring.judge",
+			"scoring.checkRetries",
 		]);
 		for (const s of byKey.values()) expect(s.description.length).toBeGreaterThan(0);
 		expect(settings.getSetting("budgets.monthlyUsd").value).toBe(150);

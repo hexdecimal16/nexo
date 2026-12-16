@@ -418,7 +418,8 @@ describe("session turns", () => {
 });
 
 describe("continuing on S2", () => {
-	const contains = { scoring: { scorers: [{ kind: "contains" as const, name: "says-done", text: "DONE" }] } };
+	// checkRetries 0: the test covers the S2 continuation, which same-model check retries come before.
+	const contains = { scoring: { checkRetries: 0, scorers: [{ kind: "contains" as const, name: "says-done", text: "DONE" }] } };
 	it("starts the next turn on S2 after a turn ran out of budget on S2, and back on S1 after S2 succeeds", async () => {
 		// Turn 1 escalates (verify_fail) and its S2 continuation runs out of the turn budget; turn 2 continues on S2.
 		const { env, deps, cwd } = sessionEnv({

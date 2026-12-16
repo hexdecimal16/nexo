@@ -12,8 +12,9 @@ function footer(output: string): string {
 }
 
 describe("scores and escalations in the chat", () => {
+	// checkRetries 0: these tests cover the escalation display, which same-model check retries come before.
 	it("shows the escalation, each score, and the latest score in the footer", async () => {
-		const h = await startHarness({ overrides: { ...FAUX_ROLES, scoring: { scorers: [{ kind: "contains", name: "says-done", text: "DONE" }] } } });
+		const h = await startHarness({ overrides: { ...FAUX_ROLES, scoring: { checkRetries: 0, scorers: [{ kind: "contains", name: "says-done", text: "DONE" }] } } });
 		h.faux.setResponses([fauxAssistantMessage("not yet"), fauxAssistantMessage("DONE")]);
 		submit(h.terminal, "finish it");
 		await until(() => expect(h.terminal.output()).toContain("↑ escalated to faux/slow — verify_fail: deterministic scorer failed: says-done"));
@@ -30,7 +31,7 @@ describe("scores and escalations in the chat", () => {
 
 	it("shows a failed S2 continuation in the chat", async () => {
 		const h = await startHarness({
-			overrides: { ...FAUX_ROLES, providers: { faux: { retryBaseDelayMs: 0, rateLimitBaseDelayMs: 0, maxRetries: 0 } }, scoring: { scorers: [{ kind: "contains", name: "says-done", text: "DONE" }] } },
+			overrides: { ...FAUX_ROLES, providers: { faux: { retryBaseDelayMs: 0, rateLimitBaseDelayMs: 0, maxRetries: 0 } }, scoring: { checkRetries: 0, scorers: [{ kind: "contains", name: "says-done", text: "DONE" }] } },
 		});
 		h.faux.setResponses([fauxAssistantMessage("not yet"), fauxAssistantMessage("", { stopReason: "error", errorMessage: "invalid request 400" })]);
 		submit(h.terminal, "finish it");
@@ -41,7 +42,7 @@ describe("scores and escalations in the chat", () => {
 	});
 
 	it("switches the footer to the S2 model as soon as an escalation applies, mid-turn", async () => {
-		const h = await startHarness({ overrides: { ...FAUX_ROLES, scoring: { scorers: [{ kind: "contains", name: "says-done", text: "DONE" }] } } });
+		const h = await startHarness({ overrides: { ...FAUX_ROLES, scoring: { checkRetries: 0, scorers: [{ kind: "contains", name: "says-done", text: "DONE" }] } } });
 		let release: () => void = () => {};
 		h.faux.setResponses([
 			fauxAssistantMessage("not yet"),
@@ -60,7 +61,7 @@ describe("scores and escalations in the chat", () => {
 
 	it("puts the footer back on S1 when the S2 continuation fails", async () => {
 		const h = await startHarness({
-			overrides: { ...FAUX_ROLES, providers: { faux: { retryBaseDelayMs: 0, rateLimitBaseDelayMs: 0, maxRetries: 0 } }, scoring: { scorers: [{ kind: "contains", name: "says-done", text: "DONE" }] } },
+			overrides: { ...FAUX_ROLES, providers: { faux: { retryBaseDelayMs: 0, rateLimitBaseDelayMs: 0, maxRetries: 0 } }, scoring: { checkRetries: 0, scorers: [{ kind: "contains", name: "says-done", text: "DONE" }] } },
 		});
 		h.faux.setResponses([fauxAssistantMessage("not yet"), fauxAssistantMessage("", { stopReason: "error", errorMessage: "invalid request 400" })]);
 		submit(h.terminal, "finish it");
@@ -103,7 +104,7 @@ describe("scores and escalations in the chat", () => {
 				...FAUX_ROLES,
 				budgets: { perRunUsd: 1, perSessionUsd: 10, perTurnShare: 0.1, estimateOutputTokens: 1 },
 				pricingOverrides: { "faux/slow": { input: 0, output: 100_000 } },
-				scoring: { scorers: [{ kind: "contains", name: "says-done", text: "DONE" }] },
+				scoring: { checkRetries: 0, scorers: [{ kind: "contains", name: "says-done", text: "DONE" }] },
 			},
 		});
 		let release: () => void = () => {};

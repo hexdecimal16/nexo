@@ -15,6 +15,7 @@ import {
 	loadScorerFile,
 	type ModelRef,
 	regexScorer,
+	snapshotProtected,
 	type Scorer,
 	type ScoreInput,
 	type ScorerSpec,
@@ -122,7 +123,16 @@ export function summarizeSpans(spans: readonly SpanRow[]): SpanSummary[] {
 		});
 }
 
+/** Fingerprints of the files each command scorer protects, by scorer name, taken before the agent's first step. */
+export function snapshotPlanProtected(plan: ScoringPlan, workspace: string): Map<string, Map<string, string>> {
+	const out = new Map<string, Map<string, string>>();
+	for (const spec of plan.specs) if (spec.kind === "command" && spec.protect?.length) out.set(scorerName(spec), snapshotProtected(workspace, spec.protect));
+	return out;
+}
+
 export interface ScoringDeps {
+	/** `snapshotPlanProtected` from before the run; a command scorer without an entry protects nothing. */
+	protectBaseline?: ReadonlyMap<string, ReadonlyMap<string, string>>;
 	env: EngineEnv;
 	runId: string;
 	depth: number;
@@ -219,8 +229,16 @@ function buildScorer(deps: ScoringDeps, spec: ScorerSpec, caller: JudgeCaller, o
 	const { config } = deps.env.deps;
 	const name = scorerName(spec);
 	switch (spec.kind) {
-		case "command":
-			return commandScorer({ name, command: spec.command, timeoutMs: spec.timeoutMs ?? config.scoring.commandTimeoutMs, run: commandRunner(deps, name, origin) });
+		case "command": {
+			const baseline = spec.protect?.length ? deps.protectBaseline?.get(name) : undefined;
+			return commandScorer({
+				name,
+				command: spec.command,
+				timeoutMs: spec.timeoutMs ?? config.scoring.commandTimeoutMs,
+				run: commandRunner(deps, name, origin),
+				...(spec.protect && baseline ? { protect: { paths: spec.protect, baseline } } : {}),
+			});
+		}
 		case "json_schema":
 			return jsonSchemaScorer({ name, schema: spec.schema });
 		case "regex":

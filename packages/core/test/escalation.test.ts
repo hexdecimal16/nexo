@@ -20,6 +20,49 @@ describe("end-of-run escalation", () => {
 	});
 
 	const contains: DeepPartial<NexoConfig> = { scoring: { scorers: [{ kind: "contains", name: "says-done", text: "DONE" }] } };
+	const retried: DeepPartial<NexoConfig> = { scoring: { checkRetries: 1, scorers: [{ kind: "contains", name: "says-done", text: "DONE" }] } };
+
+	it("sends failed checks back to the same model before escalating (scoring.checkRetries)", async () => {
+		const env = judgeEnv({ config: retried });
+		let retry = "";
+		route(env, [
+			fauxAssistantMessage("not yet"),
+			async (context) => {
+				const last = [...context.messages].reverse().find((m) => m.role === "user");
+				retry = typeof last?.content === "string" ? last.content : (last?.content.map((b) => ("text" in b ? b.text : "")).join("") ?? "");
+				return fauxAssistantMessage("DONE now");
+			},
+		]);
+		const result = await createEngine(env.deps).run({ instruction: "Finish the job" });
+		expect(result).toMatchObject({ status: "succeeded", output: "DONE now", escalations: 0, model: { id: "fast" } });
+		expect(retry).toContain("retry 1 of 1");
+		expect(retry).toContain("Do not edit, skip or weaken a check");
+		expect(retry).toContain("says-done [contains] (score 0.00)");
+		const spans = listSpans(env.deps.db, result.trajectoryId as string);
+		expect(spans.find((s) => s.kind === "check_retry")?.attrs).toMatchObject({ attempt: 1, of: 1, failed: ["says-done"], round: 0 });
+		expect(spans.some((s) => s.kind === "escalation")).toBe(false);
+		expect(listScores(env.deps.db, result.trajectoryId as string).map((s) => [s.round, s.passed])).toEqual([
+			[0, false],
+			[1, true],
+		]);
+	});
+
+	it("escalates to S2 once the same-model retries run out", async () => {
+		const env = judgeEnv({ config: retried });
+		route(env, [fauxAssistantMessage("not yet"), fauxAssistantMessage("still not"), fauxAssistantMessage("DONE now")]);
+		const result = await createEngine(env.deps).run({ instruction: "Finish the job" });
+		expect(result).toMatchObject({ status: "succeeded", output: "DONE now", escalations: 1, model: { id: "slow" } });
+		const spans = listSpans(env.deps.db, result.trajectoryId as string);
+		expect(spans.filter((s) => s.kind === "check_retry")).toHaveLength(1);
+		expect(spans.find((s) => s.kind === "escalation")?.attrs).toMatchObject({ trigger: "verify_fail", applied: true });
+	});
+
+	it("retries on the same model even when the user chose the model", async () => {
+		const env = judgeEnv({ config: retried });
+		route(env, [fauxAssistantMessage("not yet"), fauxAssistantMessage("DONE now")]);
+		const result = await createEngine(env.deps).run({ instruction: "Finish the job", model: "s1" });
+		expect(result).toMatchObject({ status: "succeeded", output: "DONE now", escalations: 0 });
+	});
 
 	it("continues on S2 with the failure feedback when a deterministic scorer fails (verify_fail)", async () => {
 		const env = judgeEnv({ config: contains });

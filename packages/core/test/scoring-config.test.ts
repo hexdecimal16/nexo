@@ -35,7 +35,7 @@ describe("scoring config", () => {
 	it("defaults to judge-only scoring with the artifact policy and rubric", () => {
 		const { paths, cwd } = setup({ models });
 		const { config } = loadConfig({ paths, cwd });
-		expect(config.scoring).toEqual({ enabled: true, scorers: [], rubric: "artifact:judge_rubric", passThreshold: 0.6, commandTimeoutMs: 120_000, subagents: false, scorersOrigin: "user", scorerTools: { policy: config.tools.policy, rules: [], nonInteractiveAsk: "deny" } });
+		expect(config.scoring).toEqual({ enabled: true, scorers: [], rubric: "artifact:judge_rubric", passThreshold: 0.6, commandTimeoutMs: 120_000, checkRetries: 2, subagents: false, scorersOrigin: "user", scorerTools: { policy: config.tools.policy, rules: [], nonInteractiveAsk: "deny" } });
 		expect(config.router.policy).toBe("artifact:router_policy");
 		expect(judgeKey(config)).toBeNull();
 	});
