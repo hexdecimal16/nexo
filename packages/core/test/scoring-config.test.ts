@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { DEFAULT_ROUTER_POLICY } from "@nexo/router";
-import { DEFAULT_JUDGE_RUBRIC } from "@nexo/scorers";
-import { getActiveArtifact, openDb, resolveNexoPaths } from "@nexo/store";
+import { DEFAULT_JUDGE_RUBRIC, PREVIOUS_JUDGE_RUBRICS } from "@nexo/scorers";
+import { ensureSeedArtifact, getActiveArtifact, openDb, resolveNexoPaths } from "@nexo/store";
 import { createRedactor, NexoError } from "@nexo/telemetry";
 import { judgeFamilyWarnings, judgeKey, loadConfig, loadJudgeRubric, loadRouterPolicy, type NexoConfig } from "../src/index.ts";
 
@@ -155,6 +155,18 @@ describe("router policy and judge rubric artifacts", () => {
 		expect(first.artifact).toMatchObject({ kind: "router_policy", name: "default", version: 1 });
 		expect(loadRouterPolicy(db, base(), "2026-10-11T00:00:01.000Z", redact).artifact.id).toBe(first.artifact.id);
 		expect(loadJudgeRubric(db, base(), "2026-10-11T00:00:00.000Z", redact).rubric.trim()).toBe(DEFAULT_JUDGE_RUBRIC);
+	});
+
+	it("moves an unedited earlier default rubric to the current default and leaves an edited one alone", () => {
+		const db = openDb(":memory:");
+		ensureSeedArtifact(db, "judge_rubric", "default", `${PREVIOUS_JUDGE_RUBRICS[0]}\n`, "2026-10-10T00:00:00.000Z");
+		const loaded = loadJudgeRubric(db, base(), "2026-10-11T00:00:00.000Z", redact);
+		expect(loaded.rubric.trim()).toBe(DEFAULT_JUDGE_RUBRIC);
+		expect(loaded.artifact.version).toBe(2);
+		expect(DEFAULT_JUDGE_RUBRIC).toContain("A deviation is anything the agent did that the user would not expect");
+		const edited = openDb(":memory:");
+		ensureSeedArtifact(edited, "judge_rubric", "default", "My own rubric\n", "2026-10-10T00:00:00.000Z");
+		expect(loadJudgeRubric(edited, base(), "2026-10-11T00:00:00.000Z", redact)).toMatchObject({ rubric: "My own rubric\n", artifact: { version: 1 } });
 	});
 
 	it("stores a file: policy as a new version and rejects an invalid one", () => {

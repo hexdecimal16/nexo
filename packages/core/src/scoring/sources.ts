@@ -1,7 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { DEFAULT_ROUTER_POLICY, parseRouterPolicy, type RouterPolicy } from "@nexo/router";
-import { DEFAULT_JUDGE_RUBRIC, type ModelRef, modelKeyOf, sameFamilyPairs } from "@nexo/scorers";
-import { type ArtifactRow, type Db, ensureManualArtifact, ensureSeedArtifact } from "@nexo/store";
+import { DEFAULT_JUDGE_RUBRIC, type ModelRef, modelKeyOf, PREVIOUS_JUDGE_RUBRICS, sameFamilyPairs } from "@nexo/scorers";
+import { appendArtifactVersion, type ArtifactRow, type Db, ensureManualArtifact, ensureSeedArtifact } from "@nexo/store";
 import { NexoError, type Redactor } from "@nexo/telemetry";
 import type { NexoConfig } from "../config/schema.ts";
 
@@ -58,9 +58,14 @@ export function loadRouterPolicy(db: Db, config: NexoConfig, nowIso: string, red
  */
 export function loadJudgeRubric(db: Db, config: NexoConfig, nowIso: string, redact: Redactor): { rubric: string; artifact: ArtifactRow } {
 	const source = config.scoring.rubric;
-	const artifact = source.startsWith("file:")
+	let artifact = source.startsWith("file:")
 		? ensureManualArtifact(db, "judge_rubric", DEFAULT_ARTIFACT_NAME, redact(readSource(source.slice("file:".length), "scoring.rubric")), nowIso)
 		: ensureSeedArtifact(db, "judge_rubric", DEFAULT_ARTIFACT_NAME, `${DEFAULT_JUDGE_RUBRIC}\n`, nowIso);
+	if (!source.startsWith("file:") && PREVIOUS_JUDGE_RUBRICS.some((old) => old.trim() === artifact.content.trim())) {
+		// The seed is written once, so an install that never edited its rubric would keep an old default forever; an edited
+		// rubric is left alone.
+		artifact = appendArtifactVersion(db, "judge_rubric", DEFAULT_ARTIFACT_NAME, `${DEFAULT_JUDGE_RUBRIC}\n`, "manual", nowIso);
+	}
 	if (!artifact.content.trim()) {
 		throw new NexoError({ code: "CONFIG_INVALID", message: "The judge rubric is empty", hint: "Write grading criteria into the rubric file", context: { source } });
 	}
