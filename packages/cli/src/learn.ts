@@ -1,5 +1,6 @@
 import { parseArgs } from "node:util";
 import { createSettings, type LearnEvent, type NexoConfig, nexoModels } from "@nexo/core";
+import { type AuditFinding, type AuditIssue, type AuditNote, auditNotes } from "@nexo/memory";
 import {
 	addMemory,
 	addPlaybookItem,
@@ -11,9 +12,11 @@ import {
 	isSkillName,
 	listMemories,
 	listPlaybookItems,
+	listPlaybookSkills,
 	type MemoryRow,
 	openDb,
 	publishPlaybook,
+	queryMemories,
 	resolveNexoPaths,
 	retireMemory,
 	retirePlaybookItem,
@@ -106,7 +109,47 @@ function memoryLine(m: MemoryRow): string {
 	return `${m.id}  ${m.scope.padEnd(16)} ${m.type.padEnd(10)} ${m.source.padEnd(5)} ${m.importance.toFixed(2)}  ${oneLine(m.content)}${state}`;
 }
 
-/** `nexo memory list [--scope s] [--type t] [--all]`, `nexo memory add <text…> [--scope] [--type] [--importance]`, `nexo memory retire <id>`. */
+/** Every live memory and active playbook item, as notes for the audit. */
+function auditableNotes(db: Db): AuditNote[] {
+	const notes: AuditNote[] = [];
+	let cursor: string | undefined;
+	do {
+		const page = queryMemories(db, { limit: 1000, ...(cursor ? { cursor } : {}) });
+		for (const m of page.memories) notes.push({ ref: m.id, kind: "memory", scope: m.scope, type: m.type, source: m.source, content: m.content });
+		cursor = page.nextCursor ?? undefined;
+	} while (cursor);
+	for (const skill of listPlaybookSkills(db)) {
+		for (const i of listPlaybookItems(db, skill)) notes.push({ ref: `${skill}/${i.key}`, kind: "playbook", scope: `skill:${skill}`, source: i.source, content: i.content });
+	}
+	return notes;
+}
+
+const AUDIT_LABELS: Record<AuditIssue, string> = {
+	delegation: "Splitting work",
+	enforceable: "Hard rule",
+	fixed_process: "Fixed process",
+	emphasis: "Emphasis",
+	overlap: "Overlap",
+};
+
+/** The audit report: each finding with its advice and the notes it names. */
+function auditReport(findings: readonly AuditFinding[], notes: readonly AuditNote[]): string {
+	const byRef = new Map(notes.map((n) => [n.ref, n]));
+	const lines: string[] = [];
+	for (const f of findings) {
+		lines.push(`${AUDIT_LABELS[f.issue]}: ${f.detail}. ${f.advice}`);
+		for (const ref of f.refs) {
+			const n = byRef.get(ref);
+			if (n) lines.push(`  ${ref}  ${n.scope} · ${n.source}  ${oneLine(n.content)}`);
+		}
+		lines.push("");
+	}
+	lines.push(`${findings.length} finding${findings.length === 1 ? "" : "s"} over ${notes.length} note${notes.length === 1 ? "" : "s"}.`);
+	lines.push("Nothing was changed. Retire a note with `nexo memory retire <id>` or `nexo playbook retire <skill> <key>`; the curator never changes notes whose source is human or user.");
+	return `${lines.join("\n")}\n`;
+}
+
+/** `nexo memory list [--scope s] [--type t] [--all]`, `nexo memory add <text…> [--scope] [--type] [--importance]`, `nexo memory retire <id>`, `nexo memory audit`. */
 export function memoryCommand(args: string[], io: CliIO, options: CliOptions): number {
 	const [sub, ...rest] = args;
 	const { values, positionals } = parseArgs({
@@ -114,10 +157,15 @@ export function memoryCommand(args: string[], io: CliIO, options: CliOptions): n
 		allowPositionals: true,
 		options: { scope: { type: "string" }, type: { type: "string" }, importance: { type: "string" }, all: { type: "boolean" }, limit: { type: "string" } },
 	});
-	if (sub !== "list" && sub !== "add" && sub !== "retire") throw usageError(sub === undefined ? "nexo memory needs list, add or retire" : `Unknown memory subcommand "${sub}"`);
+	if (sub !== "list" && sub !== "add" && sub !== "retire" && sub !== "audit") throw usageError(sub === undefined ? "nexo memory needs list, add, retire or audit" : `Unknown memory subcommand "${sub}"`);
 	const store = openStore(options);
 	try {
 		const now = new Date().toISOString();
+		if (sub === "audit") {
+			const notes = auditableNotes(store.db);
+			io.stdout.write(auditReport(auditNotes(notes), notes));
+			return 0;
+		}
 		if (sub === "list") {
 			const rows = listMemories(store.db, {
 				scope: values.scope,

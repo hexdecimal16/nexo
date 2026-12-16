@@ -69,6 +69,23 @@ describe("nexo memory", () => {
 		expect(after.out()).toContain("Never deploy on Fridays [retired]");
 	});
 
+	it("audits learned notes without changing them", async () => {
+		const h = home();
+		const d = db(h);
+		const lesson = addMemory(d, { scope: "user", type: "lesson", content: "Split research tasks into parallel subagents to save time", importance: 0.5, source: "ace" }, createRedactor(), "2026-12-01T00:00:00.000Z");
+		addMemory(d, { scope: "global", type: "fact", content: "Prod is eu-west-1", importance: 0.5, source: "user" }, createRedactor(), "2026-12-01T00:00:00.000Z");
+		d.close();
+		const t = io();
+		expect(await runCli(["memory", "audit"], t, h)).toBe(0);
+		expect(t.out()).toContain("Splitting work: 1 note says how to split work");
+		expect(t.out()).toContain(lesson.id);
+		expect(t.out()).toContain("1 finding over 2 notes.");
+		expect(t.out()).toContain("Nothing was changed.");
+		const after = io();
+		await runCli(["memory", "list"], after, h);
+		expect(after.out()).toContain("2 memories");
+	});
+
 	it("rejects bad input with structured errors", async () => {
 		const h = home();
 		const cases: [string[], string, number][] = [

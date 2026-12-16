@@ -67,6 +67,7 @@ export const USAGE = `Usage:
   nexo memory list [--scope user|global|skill:<name>] [--type fact|preference|lesson|workflow] [--all]
   nexo memory add <text...> [--scope …] [--type …] [--importance 0..1]
   nexo memory retire <id>
+  nexo memory audit                        learned notes to review: subagent rules, hard rules, fixed processes, emphasis, overlaps
   nexo playbook show <skill> [--all]
   nexo playbook add <skill> <text...>
   nexo playbook retire <skill> <key>
