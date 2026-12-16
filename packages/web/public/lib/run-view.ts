@@ -1,7 +1,15 @@
-import type { Feedback, InjectedMemories, ReadOnlyInfo, RunDetailResponse, RunStatus, RunSummary } from "./api-types.ts";
+import type { Feedback, InjectedMemories, ProblemReport, ReadOnlyInfo, RunDetailResponse, RunStatus, RunSummary } from "./api-types.ts";
 import { renderError, runLink, sessionLink, stateClass, statusBadge, verdictBadge } from "./common-view.ts";
 import { durationMs, formatDuration, formatTime, formatUsd, shortId, truncate } from "./format.ts";
 import { html, type SafeHtml } from "./html.ts";
+
+/** Problems the agent reported with report_problem, with the run (or subagent) that reported each. */
+export function renderProblems(problems: readonly ProblemReport[], runId: string): SafeHtml {
+	if (problems.length === 0) return html`<p class="muted">The agent reported no problems.</p>`;
+	return html`<ul class="problems">${problems.map(
+		(p) => html`<li><span class="mono">${formatTime(p.at)}</span> <strong>${p.kind.replaceAll("_", " ")}</strong>${p.runId === runId ? "" : html` <span class="muted">from subagent <a href="${runLink(p.runId)}">${shortId(p.runId)}</a></span>`}<div>${p.description}</div></li>`,
+	)}</ul>`;
+}
 
 /** The memories injected into the run, with where the selection was recorded and each memory's rank score. */
 export function renderInjectedMemories(data: InjectedMemories | null, runId: string): SafeHtml {

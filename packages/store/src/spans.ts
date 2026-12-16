@@ -22,7 +22,8 @@ export type SpanKind =
 	| "approval_call"
 	| "decision"
 	| "decision_call"
-	| "embedding_call";
+	| "embedding_call"
+	| "problem_report";
 
 export type SpanStatus = "running" | "ok" | "error";
 

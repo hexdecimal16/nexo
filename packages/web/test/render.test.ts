@@ -6,7 +6,7 @@ import { filePath, mediaKind, parseUnifiedDiff, renderFile, renderListing, rende
 import { durationMs, formatDuration, formatUsd } from "../public/lib/format.ts";
 import { esc, html } from "../public/lib/html.ts";
 import { createPoller, MAX_POLL_BACKOFF_MS, POLL_MS, pollDelay } from "../public/lib/poller.ts";
-import { renderChildren, renderFeedbackForm, renderRunHeader, shouldPoll } from "../public/lib/run-view.ts";
+import { renderChildren, renderFeedbackForm, renderProblems, renderRunHeader, shouldPoll } from "../public/lib/run-view.ts";
 import { renderSessionRows, sessionsQuery } from "../public/lib/sessions-view.ts";
 import { readRunFilters, renderRunRows, renderRunsNote, renderSessionFilter, renderStatusOptions, runsPageSearch, runsQuery } from "../public/lib/runs-view.ts";
 import { findSpan, renderImageStrip, renderSpanDetail, renderSpanTree, spanImages } from "../public/lib/span-view.ts";
@@ -157,9 +157,24 @@ describe("run view", () => {
 		childFeedback: {},
 		scores: [],
 		escalations: [],
+		problems: [],
 		judgeDisagrees: false,
 		injectedMemories: null,
 		...overrides,
+	});
+
+	it("escapes reported problems and links those from a subagent", () => {
+		const markup = renderProblems(
+			[
+				{ runId: "r1", at: "2026-10-10T10:00:00.000Z", kind: "missing_file", description: XSS },
+				{ runId: "01J00000000000000000000009", at: "2026-10-10T10:01:00.000Z", kind: "credential", description: "token rejected" },
+			],
+			"r1",
+		).value;
+		expectInert(markup);
+		expect(markup).toContain("<strong>missing file</strong>");
+		expect(markup).toContain("from subagent <a href=");
+		expect(renderProblems([], "r1").value).toContain("The agent reported no problems.");
 	});
 
 	it("escapes instruction, output, model and error text and shows model source", () => {

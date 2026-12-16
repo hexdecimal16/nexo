@@ -5,10 +5,11 @@ import { type RunDir, sessionRunDirs } from "@nexo/store";
 import { type ChangeTracker, createAskUserTool, createBuiltinTools, createWebSearchTool, type FileLeases, SEARCH_PROVIDER_IDS, type SearchProviderId } from "@nexo/tools";
 import { withToolErrorCodes } from "./errors.ts";
 import { createAttachMcpTool } from "./mcp-attach.ts";
+import { createReportProblemTool } from "./report-problem-tool.ts";
 import type { EngineEnv, ExtraToolsFactory, RunToolContext } from "./run.ts";
 
 /** The tools an explore-mode subagent keeps: read-only research. */
-const EXPLORE_TOOLS: ReadonlySet<string> = new Set(["read", "web_fetch", "web_search", "load_skill"]);
+const EXPLORE_TOOLS: ReadonlySet<string> = new Set(["read", "web_fetch", "web_search", "load_skill", "report_problem"]);
 
 export interface RunToolsInput {
 	env: EngineEnv;
@@ -69,8 +70,10 @@ export async function buildRunTools(input: RunToolsInput): Promise<AgentTool<any
 	});
 	if (webSearchTool) tools.push(webSearchTool);
 	// ask_user only where someone can answer: a root run whose prompter is interactive and implements ask. Headless runs
-	// never see it, so they cannot block waiting on a person.
+	// never see it, so they cannot block waiting on a person; they get report_problem instead, so a problem with the
+	// task or environment is recorded for the user rather than lost in the final answer.
 	if (input.depth === 0 && deps.prompter.interactive && deps.prompter.ask) tools.push(createAskUserTool({ prompter: deps.prompter }));
+	else tools.push(createReportProblemTool({ recorder: input.toolCtx.recorder, parentSpanId: input.toolCtx.toolSpanId }));
 	for (const factory of input.extraToolFactories) tools.push(...factory(input.toolCtx));
 	const deferredMcp = deps.mcp ? Object.entries(config.mcp.servers).filter(([, server]) => server.deferred === true).map(([name]) => name) : [];
 	if (deps.mcp) tools.push(...(await deps.mcp.tools(deferredMcp.length > 0 ? { except: deferredMcp } : undefined)));

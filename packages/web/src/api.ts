@@ -66,6 +66,7 @@ import type {
 	PlaybookResponse,
 	PlaybookRetireResponse,
 	PlaybookVersion,
+	ProblemReport,
 	ReadOnlyInfo,
 	RunDetailResponse,
 	RunListResponse,
@@ -182,6 +183,7 @@ export function runDetailResponse(ctx: ApiContext, id: string): RunDetailRespons
 		childFeedback,
 		scores: listScores(ctx.db, id).map(({ details: { rubric: _rubric, ...details }, ...score }) => ({ ...score, details })),
 		escalations: listEscalations(ctx.db, id),
+		problems: listProblems(ctx.db, id),
 		judgeDisagrees: judgeDisagrees(ctx.db, id),
 		injectedMemories: injectedMemories(ctx, run),
 	};
@@ -214,6 +216,22 @@ function injectedMemories(ctx: ApiContext, run: RunRow): RunDetailResponse["inje
 		return { fromRunId: runId, mode: typeof span.attrs.mode === "string" ? span.attrs.mode : null, candidates: num(span.attrs.candidates), items };
 	}
 	return null;
+}
+
+/** Problems reported with report_problem in the run and its subagents, oldest first. */
+function listProblems(db: Db, runId: string): ProblemReport[] {
+	return descendantRunIds(db, runId)
+		.flatMap((rid) =>
+			listSpans(db, rid)
+				.filter((s) => s.kind === "problem_report")
+				.map((s) => ({
+					runId: rid,
+					at: s.startedAt,
+					kind: typeof s.attrs.kind === "string" ? s.attrs.kind : s.name,
+					description: typeof s.attrs.description === "string" ? s.attrs.description : "",
+				})),
+		)
+		.sort((a, b) => a.at.localeCompare(b.at));
 }
 
 /** The run's own `escalation` spans, oldest first. */

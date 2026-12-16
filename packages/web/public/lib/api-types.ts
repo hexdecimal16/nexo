@@ -162,6 +162,15 @@ export interface Feedback {
 	createdAt: string;
 }
 
+/** A problem the agent recorded with report_problem. */
+export interface ProblemReport {
+	/** The run that reported it: the run itself or one of its subagents. */
+	runId: string;
+	at: string;
+	kind: string;
+	description: string;
+}
+
 export interface RunDetailResponse {
 	run: RunSummary;
 	runJson: RunJsonView | null;
@@ -173,6 +182,8 @@ export interface RunDetailResponse {
 	/** Every score of the run, by round. */
 	scores: Score[];
 	escalations: Escalation[];
+	/** Problems reported with report_problem in this run and its subagents, oldest first. */
+	problems: ProblemReport[];
 	/** True when the latest judge verdict and the latest human verdict disagree. */
 	judgeDisagrees: boolean;
 	/** The memories retrieval chose for this run (or for the session turn whose set it reuses); null when none was recorded. */
