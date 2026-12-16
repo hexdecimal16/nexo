@@ -1,14 +1,14 @@
 {
   "name": "@nexo/remote",
-  "version": "0.4.36",
+  "version": "0.4.37",
   "private": true,
   "type": "module",
   "exports": { ".": "./src/index.ts" },
   "dependencies": {
-    "@nexo/core": "0.4.36",
-    "@nexo/store": "0.4.36",
-    "@nexo/telemetry": "0.4.36",
-    "@nexo/tools": "0.4.36",
-    "@nexo/web": "0.4.36"
+    "@nexo/core": "0.4.37",
+    "@nexo/store": "0.4.37",
+    "@nexo/telemetry": "0.4.37",
+    "@nexo/tools": "0.4.37",
+    "@nexo/web": "0.4.37"
   }
 }
