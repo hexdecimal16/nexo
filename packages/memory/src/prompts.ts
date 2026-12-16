@@ -75,7 +75,10 @@ export const REFLECTOR_SYSTEM = `You review one finished run of an AI agent and 
 ${LEARN_DATA_NOTE}
 Rules:
 - A lesson is one short, specific, actionable sentence that will help a future run. Skip anything generic ("be careful").
-- Include lessons about how the work was split up: independent tasks that could have run in parallel, tasks over-provisioned on a strong model, tasks that needed one.
+- A lesson says when it applies and why, so a future run can tell when it does not: "when X, do Y because Z", not "always do Y".
+- Do not turn one run into a fixed procedure for every task of a kind: no lesson that every such task must follow set steps, must be delegated to subagents, or must be verified a set number of times. Capable models choose their own steps; a mandated process adds cost without adding accuracy.
+- A lesson about how the work was split up (parallel subagents, a weaker or stronger model) needs evidence from this run, such as time or cost saved or lost, and names the condition under which the split paid off or hurt.
+- Write rules as plain sentences, without emphasis words in capitals (IMPORTANT, MUST, CRITICAL, ALWAYS, NEVER).
 - The human verdict and comment outrank the automatic scores. A not_done comment says what went wrong.
 - type: fact (about the user's world), preference (how the user wants things), lesson (what worked or failed), workflow (a sequence of steps that worked).
 - scope: user (about this user), global (true for any user), project (only true for this repository: its commands, conventions, layout), skill (only for the named skill; set "skill").
@@ -91,6 +94,8 @@ Rules:
 - memory ops: "add" a new memory; "update" an existing memory (by id) whose content should be refined; "supersede" an existing memory (by id) that a lesson contradicts; "noop" when a lesson is already covered. Never restate an existing memory as an add.
 - playbook ops (only for the skills listed): "add" an item (one imperative sentence); "update" an item (by skill and key); "retire" an item (by skill and key) that the evidence shows is wrong or harmful.
 - Never update, supersede or retire a memory or item whose source is human or user; add a new one instead when needed.
+- When a lesson conflicts with a live memory whose source is human or user, the human one wins: noop the lesson.
+- A lesson that prescribes a fixed process for every task of a kind ("always split research into subagents", "always verify twice") is rewritten to say when it applies and why, or dropped with a noop. Write content as plain sentences, without emphasis words in capitals.
 - Memory scope is user, global or project (this repository; write exactly "project").
 - Keep each content under ${MAX_PROPOSED_CHARS} characters, one idea per memory or item.
 - At most ${MAX_DELTA_OPS} ops per list. Empty lists are fine.
