@@ -177,7 +177,9 @@ class InteractiveApp {
 	private readonly settings: Settings;
 	private readonly terminal: Terminal;
 	private readonly tui: ChatScreen;
-	private readonly chat = new ChatLog();
+	/** Whether tool lines and thinking show everything: true while the ctrl+o transcript is open. Declared before the chat, which reads it. */
+	private readonly view = new ViewMode();
+	private readonly chat = new ChatLog(this.view);
 	private readonly status = new Container();
 	/** The running step's tool calls and subagents, pinned between the chat and the loader so they never change above the screen. */
 	private readonly livePanel = new LivePanel(() => Math.floor(this.terminal.rows / 2));
@@ -222,7 +224,6 @@ class InteractiveApp {
 	/** Each running subagent's last thinking lines, for the latest line on its row. */
 	private readonly subagentThinking = new Map<string, string>();
 	private tools = new Map<string, ToolLine>();
-	private readonly view = new ViewMode();
 	private subagents = new Map<string, SubagentLine>();
 	private tickTimer: NodeJS.Timeout | null = null;
 	private loader: Loader | null = null;

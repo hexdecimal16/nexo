@@ -17,15 +17,31 @@ export function fitLines(lines: readonly string[], width: number): string[] {
 	return lines.map((line) => (visibleWidth(line) > width ? truncateToWidth(line, width, "…") : line));
 }
 
-/** A Container whose rendered lines never exceed the width. */
+/** A component whose lines never exceed the width it renders at, so a SafeContainer does not check them again. */
+export interface FitsWidth {
+	readonly fitsWidth: true;
+}
+
+/** The lines of `component` cut to the width, unless the component already guarantees that they fit. */
+function fitTo(component: Component, lines: readonly string[], width: number): readonly string[] {
+	return (component as Partial<FitsWidth>).fitsWidth === true ? lines : fitLines(lines, width);
+}
+
+/**
+ * A Container whose rendered lines never exceed the width. Children that declare FitsWidth are not checked again: the
+ * chat checks each settled row once, so a long session is not measured line by line on every frame.
+ */
 export class SafeContainer extends Container {
 	override render(width: number): string[] {
-		return fitLines(super.render(width), width);
+		const lines: string[] = [];
+		for (const child of this.children) for (const line of fitTo(child, child.render(width), width)) lines.push(line);
+		return lines;
 	}
 }
 
 /** Markdown whose rendered lines never exceed the width. */
-export class SafeMarkdown extends Markdown {
+export class SafeMarkdown extends Markdown implements FitsWidth {
+	readonly fitsWidth = true;
 	override render(width: number): string[] {
 		return fitLines(super.render(width), width);
 	}
@@ -50,7 +66,8 @@ export function holdOpenTable(text: string): { text: string; rows: number | null
  * A table's column widths change with its rows, and once its top has scrolled off the screen the main-screen renderer
  * can only redraw it by clearing the scrollback; held back, it is drawn once, complete. `finish()` ends the stream.
  */
-export class StreamingMarkdown implements Component {
+export class StreamingMarkdown implements Component, FitsWidth {
+	readonly fitsWidth = true;
 	private readonly markdown: SafeMarkdown;
 	private text = "";
 	private shown = "";
@@ -94,24 +111,66 @@ export class StreamingMarkdown implements Component {
  * The conversation. Components that still change (the streaming answer, the thinking block) are marked live, and
  * `liveStart` says on which line the first of them began in the last render: only those lines may change once they
  * have scrolled off the screen (see ChatScreen).
+ *
+ * Every other row is settled: it is rendered and cut to the width once, and its lines are reused on later frames until
+ * the width or the view mode (ctrl+o's verbose view) changes. A row that is not live must therefore not change once it
+ * has been drawn: rows that still change wait in the live panel, or are marked live until they are done.
  */
-export class ChatLog extends Container {
+export class ChatLog extends Container implements FitsWidth {
+	readonly fitsWidth = true;
 	private readonly live = new Set<Component>();
+	private settled = new WeakMap<Component, { width: number; verbose: boolean; lines: readonly string[] }>();
+	private readonly view: ViewMode | undefined;
 	liveStart: number | null = null;
+	constructor(view?: ViewMode) {
+		super();
+		this.view = view;
+	}
 	setLive(component: Component, live: boolean): void {
 		if (live) this.live.add(component);
 		else this.live.delete(component);
+		this.settled.delete(component);
+	}
+	override removeChild(component: Component): void {
+		super.removeChild(component);
+		this.live.delete(component);
+		this.settled.delete(component);
 	}
 	override clear(): void {
 		super.clear();
 		this.live.clear();
+		this.settled = new WeakMap();
+	}
+	/** The theme may have changed: every row is rendered again. */
+	override invalidate(): void {
+		this.settled = new WeakMap();
+		super.invalidate();
+	}
+	/**
+	 * Chat rows take no mouse input. Container's hit test would render every row again, uncached, for each pointer event
+	 * the ctrl+o transcript receives (one per cell the pointer crosses).
+	 */
+	override handleMouse(): undefined {
+		return undefined;
 	}
 	override render(width: number): string[] {
+		const verbose = this.view?.verbose ?? false;
 		const lines: string[] = [];
 		this.liveStart = null;
 		for (const child of this.children) {
-			if (this.liveStart === null && this.live.has(child)) this.liveStart = lines.length;
-			for (const line of child.render(width)) lines.push(line);
+			let part: readonly string[];
+			if (this.live.has(child)) {
+				if (this.liveStart === null) this.liveStart = lines.length;
+				part = fitTo(child, child.render(width), width);
+			} else {
+				let entry = this.settled.get(child);
+				if (!entry || entry.width !== width || entry.verbose !== verbose) {
+					entry = { width, verbose, lines: fitTo(child, child.render(width), width) };
+					this.settled.set(child, entry);
+				}
+				part = entry.lines;
+			}
+			for (const line of part) lines.push(line);
 		}
 		return lines;
 	}
