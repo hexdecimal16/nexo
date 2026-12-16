@@ -364,3 +364,18 @@ export function simpleCommands(command: string): string[] | null {
 	if (segments.some((words) => words.length === 0)) return null;
 	return segments.map((words) => words.map(shellWord).join(" "));
 }
+
+/**
+ * Browser tools of a Playwright MCP server (`mcp__<server>__browser_<name>`) that only read the page or the browser's
+ * state. browser_evaluate runs arbitrary JavaScript and browser_take_screenshot writes a file, so both stay with the
+ * approver.
+ */
+const READ_ONLY_BROWSER_TOOLS: ReadonlySet<string> = new Set(["browser_snapshot", "browser_console_messages", "browser_network_requests", "browser_find", "browser_wait_for"]);
+
+/** True for an MCP browser tool call that only reads: the tools above, and browser_tabs listing the tabs. */
+export function isReadOnlyBrowserCall(toolName: string, args: unknown): boolean {
+	const name = /^mcp__.+__(browser_[a-z_]+)$/.exec(toolName)?.[1];
+	if (!name) return false;
+	if (READ_ONLY_BROWSER_TOOLS.has(name)) return true;
+	return name === "browser_tabs" && typeof args === "object" && args !== null && (args as { action?: unknown }).action === "list";
+}

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { NexoError } from "@nexo/telemetry";
-import { type ApprovalRequest, createPolicy, stripCdPrefix, READ_ONLY_REASON, SEGMENTS_REASON, bashSegments, nonInteractivePrompter, type Prompter, type SessionRule, type ToolPolicyConfig } from "../src/index.ts";
+import { type ApprovalRequest, createPolicy, stripCdPrefix, READ_ONLY_BROWSER_REASON, READ_ONLY_REASON, SEGMENTS_REASON, bashSegments, nonInteractivePrompter, type Prompter, type SessionRule, type ToolPolicyConfig } from "../src/index.ts";
 
 const cfg: ToolPolicyConfig = {
 	policy: { read: "allow", bash: "ask", web_fetch: "deny" },
@@ -153,6 +153,28 @@ describe("authorize with session rules and the approver", () => {
 		// Auto mode off: the box, as before.
 		expect(await policy.authorize(p, "bash", { command: "git status" })).toMatchObject({ allowed: false });
 		expect(p.asked).toHaveLength(2);
+	});
+
+	it("auto mode allows read-only browser tools without the approver and still asks about ones that act", async () => {
+		const policy = createPolicy({ policy: {}, rules: [], nonInteractiveAsk: "deny" });
+		let calls = 0;
+		const classify = async () => (calls++, { decision: "ask" as const, reason: "x" });
+		const p = recordingPrompter("deny");
+		const reads: [string, object][] = [
+			["mcp__playwright-work__browser_snapshot", {}],
+			["mcp__playwright-personal__browser_tabs", { action: "list" }],
+			["mcp__pw__browser_console_messages", {}],
+		];
+		for (const [tool, args] of reads) {
+			expect(await policy.authorize(p, tool, args, undefined, undefined, { classify })).toEqual({ allowed: true, by: "auto", reason: READ_ONLY_BROWSER_REASON });
+		}
+		expect(calls).toBe(0);
+		await policy.authorize(p, "mcp__pw__browser_tabs", { action: "close", index: 0 }, undefined, undefined, { classify });
+		await policy.authorize(p, "mcp__pw__browser_evaluate", { function: "() => 1" }, undefined, undefined, { classify });
+		await policy.authorize(p, "browser_snapshot", {}, undefined, undefined, { classify });
+		expect(calls).toBe(3);
+		// Auto mode off: the user is asked, as before.
+		expect(await policy.authorize(p, "mcp__pw__browser_snapshot", {})).toMatchObject({ allowed: false });
 	});
 
 	it("a config deny rule still applies to the whitespace-normalized command", async () => {

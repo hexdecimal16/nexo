@@ -1,5 +1,5 @@
 import { NexoError } from "@nexo/telemetry";
-import { isReadOnlyCommand, simpleCommands } from "./read-only.ts";
+import { isReadOnlyBrowserCall, isReadOnlyCommand, simpleCommands } from "./read-only.ts";
 import { describeSessionRule, matchesSessionRule, type SessionRule, sessionRuleFor } from "./session-rules.ts";
 
 export type PolicyAction = "allow" | "ask" | "deny";
@@ -107,6 +107,8 @@ export interface ToolPolicy {
 
 /** The auto-allow reason for a bash command `isReadOnlyCommand` accepts; the approver is not called. */
 export const READ_ONLY_REASON = "read-only command";
+/** The auto-allow reason for a browser tool call `isReadOnlyBrowserCall` accepts; the approver is not called. */
+export const READ_ONLY_BROWSER_REASON = "read-only browser tool";
 
 /** The auto-allow reason for a bash command whose every part is read-only or already allowed; the approver is not called. */
 export const SEGMENTS_REASON = "every part of the command is read-only or already allowed";
@@ -263,6 +265,8 @@ export function createPolicy(cfg: ToolPolicyConfig): ToolPolicy {
 			if (options.classify && toolName === "bash" && command !== null && isReadOnlyCommand(command)) {
 				return { allowed: true, by: "auto", reason: READ_ONLY_REASON };
 			}
+			// The same for a browser tool that only reads the page: about 4 s of approver wait per call saved.
+			if (options.classify && isReadOnlyBrowserCall(toolName, args)) return { allowed: true, by: "auto", reason: READ_ONLY_BROWSER_REASON };
 			if (options.classify) {
 				const verdict = await options.classify(toolName, args, signal);
 				if (signal?.aborted) return aborted();
