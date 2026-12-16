@@ -713,7 +713,7 @@ export async function executeRun(env: EngineEnv, input: ExecuteInput): Promise<R
 			charge: (usd, unknown) => cost.chargeSettled(usd, unknown),
 		};
 		// Retrieval starts before the MCP tools load, so the query embedding runs during that wait.
-		const retrieval = !input.memoryContext && !input.signal?.aborted ? retrieveRunMemories(memoryDeps, request.instruction, ["user", "global", ...(request.projectDir ? [projectScope(request.projectDir)] : []), ...(skill ? [`skill:${skill.name}`] : [])]) : null;
+		const retrieval = !input.memoryContext && !input.signal?.aborted ? retrieveRunMemories(memoryDeps, request.instruction, ["user", "global", ...(request.projectDir ? [projectScope(request.projectDir)] : []), ...(skill ? [`skill:${skill.name}`] : [])], { share: deps.config.memory.holdout, key: runId }) : null;
 		retrieval?.catch(() => undefined); // awaited below; a rejection while the MCP tools load is not unhandled
 
 		/** Tools of servers the agent attached during the current step; `prepareNextTurnWithContext` adds them to the run. */

@@ -295,6 +295,7 @@ describe("config settings", () => {
 			"learning.perJobUsd",
 			"memory.enabled",
 			"memory.maxTokens",
+			"memory.holdout",
 			"models.judge",
 			"scoring.judge",
 		]);

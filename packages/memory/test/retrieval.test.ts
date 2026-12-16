@@ -6,6 +6,7 @@ import {
 	cosine,
 	DEDUP_COSINE,
 	estimateTokens,
+	holdoutDraw,
 	isDuplicate,
 	jaccard,
 	memoryBlock,
@@ -15,9 +16,29 @@ import {
 	relevanceScores,
 	retrieveMemories,
 	selectWithinTokens,
+	splitHoldout,
 } from "../src/index.ts";
 
 const redact = createRedactor();
+
+describe("holdout", () => {
+	it("draws a stable number in [0, 1) per key and withholds about the configured share", () => {
+		const items = Array.from({ length: 200 }, (_, i) => ({ memory: { id: `m${i}` } }));
+		expect(holdoutDraw("run1:m1")).toBe(holdoutDraw("run1:m1"));
+		for (const r of items) {
+			const draw = holdoutDraw(`run1:${r.memory.id}`);
+			expect(draw).toBeGreaterThanOrEqual(0);
+			expect(draw).toBeLessThan(1);
+		}
+		expect(splitHoldout(items, 0, "run1").withheld).toEqual([]);
+		expect(splitHoldout(items, 1, "run1").shown).toEqual([]);
+		const half = splitHoldout(items, 0.5, "run1");
+		expect(half.withheld.length).toBeGreaterThan(60);
+		expect(half.withheld.length).toBeLessThan(140);
+		expect(splitHoldout(items, 0.5, "run1")).toEqual(half);
+		expect(splitHoldout(items, 0.5, "run2").withheld).not.toEqual(half.withheld);
+	});
+});
 const NOW = new Date("2026-10-12T00:00:00.000Z");
 const WEIGHTS = { relevance: 1, importance: 0.5, recency: 0.3 };
 const OPTS = { weights: WEIGHTS, tauDays: 14, now: NOW, maxTokens: 1500, topK: 20 };

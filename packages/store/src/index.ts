@@ -8,6 +8,7 @@ export * from "./feedback.ts";
 export * from "./ids.ts";
 export * from "./learn-jobs.ts";
 export * from "./memories.ts";
+export * from "./memory-holdout.ts";
 export * from "./paths.ts";
 export * from "./playbooks.ts";
 export * from "./prompt-history.ts";

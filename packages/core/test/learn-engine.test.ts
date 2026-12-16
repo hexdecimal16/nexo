@@ -47,6 +47,17 @@ describe("memory in run context", () => {
 		expect(readFileSync(join(result.runDir as string, "context", "memories.md"), "utf8")).toContain("- (preference · user · user) Use pnpm, never npm");
 	});
 
+	it("withholds memories under memory.holdout and records them on the memory_read span", async () => {
+		const env = makeEnv({ config: { memory: { holdout: 1 } } });
+		const m = addMemory(env.deps.db, { scope: "user", type: "preference", content: "Use pnpm, never npm", importance: 0.9, source: "user" }, env.deps.redact, NOW());
+		const c = capture(env, [fauxAssistantMessage("done")]);
+		const result = await createEngine(env.deps).run({ instruction: "Install the pnpm dependencies" });
+		expect(result.status).toBe("succeeded");
+		expect(c.systems[0]).not.toContain("Use pnpm, never npm");
+		const read = listSpans(env.deps.db, result.trajectoryId as string).find((s) => s.kind === "memory_read");
+		expect(read?.attrs).toMatchObject({ holdout: 1, withheld: [m.id], selected: [] });
+	});
+
 	it("runs normally with no memories and records an empty memory_read span", async () => {
 		const env = makeEnv();
 		const c = capture(env, [fauxAssistantMessage("done")]);

@@ -8,11 +8,14 @@ import {
 	type Db,
 	ensureNexoDirs,
 	getActiveArtifact,
+	getMemory,
+	type HoldoutSide,
 	isMemoryType,
 	isSkillName,
 	listMemories,
 	listPlaybookItems,
 	listPlaybookSkills,
+	memoryHoldoutStats,
 	type MemoryRow,
 	openDb,
 	publishPlaybook,
@@ -149,21 +152,52 @@ function auditReport(findings: readonly AuditFinding[], notes: readonly AuditNot
 	return `${lines.join("\n")}\n`;
 }
 
-/** `nexo memory list [--scope s] [--type t] [--all]`, `nexo memory add <text…> [--scope] [--type] [--importance]`, `nexo memory retire <id>`, `nexo memory audit`. */
+/** The holdout report: per memory, the mean judge score of runs that saw it and of runs that had it withheld. */
+function holdoutReport(db: Db, share: number, minRuns: number): string {
+	const stats = memoryHoldoutStats(db);
+	if (stats.length === 0) {
+		return share > 0
+			? "No judged run has used the holdout yet; runs fill this in as they are judged.\n"
+			: "memory.holdout is 0, so no run has withheld a memory. Turn it on with `nexo settings set memory.holdout 0.2`, then check back after some judged runs.\n";
+	}
+	const side = (s: HoldoutSide) => `${s.meanScore === null ? "–" : s.meanScore.toFixed(2)} over ${s.runs}`;
+	const ready = stats.filter((s) => s.shown.runs >= minRuns && s.withheld.runs >= minRuns);
+	const lines = [
+		`Mean first-round judge score of runs that saw each memory and of runs that had it withheld (memory.holdout ${share}). Lowest difference first: a negative difference means runs did better without the memory.`,
+	];
+	for (const s of ready) {
+		const m = getMemory(db, s.memoryId);
+		const diff = s.diff ?? 0;
+		lines.push(`${s.memoryId}  shown ${side(s.shown)}  withheld ${side(s.withheld)}  difference ${diff >= 0 ? "+" : ""}${diff.toFixed(2)}  ${m ? oneLine(m.content) : "(deleted)"}${m?.retiredAt ? " [retired]" : ""}`);
+	}
+	const waiting = stats.length - ready.length;
+	if (waiting > 0) lines.push(`${waiting} more memor${waiting === 1 ? "y has" : "ies have"} fewer than ${minRuns} judged runs on one side; a difference over so few runs is noise.`);
+	return `${lines.join("\n")}\n`;
+}
+
+/** `nexo memory list [--scope s] [--type t] [--all]`, `nexo memory add <text…> [--scope] [--type] [--importance]`, `nexo memory retire <id>`, `nexo memory audit`, `nexo memory holdout [--min-runs n]`. */
 export function memoryCommand(args: string[], io: CliIO, options: CliOptions): number {
 	const [sub, ...rest] = args;
 	const { values, positionals } = parseArgs({
 		args: rest,
 		allowPositionals: true,
-		options: { scope: { type: "string" }, type: { type: "string" }, importance: { type: "string" }, all: { type: "boolean" }, limit: { type: "string" } },
+		options: { scope: { type: "string" }, type: { type: "string" }, importance: { type: "string" }, all: { type: "boolean" }, limit: { type: "string" }, "min-runs": { type: "string" } },
 	});
-	if (sub !== "list" && sub !== "add" && sub !== "retire" && sub !== "audit") throw usageError(sub === undefined ? "nexo memory needs list, add, retire or audit" : `Unknown memory subcommand "${sub}"`);
+	if (sub !== "list" && sub !== "add" && sub !== "retire" && sub !== "audit" && sub !== "holdout") {
+		throw usageError(sub === undefined ? "nexo memory needs list, add, retire, audit or holdout" : `Unknown memory subcommand "${sub}"`);
+	}
 	const store = openStore(options);
 	try {
 		const now = new Date().toISOString();
 		if (sub === "audit") {
 			const notes = auditableNotes(store.db);
 			io.stdout.write(auditReport(auditNotes(notes), notes));
+			return 0;
+		}
+		if (sub === "holdout") {
+			const minRuns = values["min-runs"] === undefined ? 5 : Number(values["min-runs"]);
+			if (!Number.isInteger(minRuns) || minRuns < 1) throw usageError("--min-runs must be a whole number of at least 1");
+			io.stdout.write(holdoutReport(store.db, store.config.memory.holdout, minRuns));
 			return 0;
 		}
 		if (sub === "list") {

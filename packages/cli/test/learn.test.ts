@@ -86,10 +86,17 @@ describe("nexo memory", () => {
 		expect(after.out()).toContain("2 memories");
 	});
 
+	it("explains how to turn the holdout on before any run used it", async () => {
+		const t = io();
+		expect(await runCli(["memory", "holdout"], t, home())).toBe(0);
+		expect(t.out()).toContain("memory.holdout is 0, so no run has withheld a memory");
+	});
+
 	it("rejects bad input with structured errors", async () => {
 		const h = home();
 		const cases: [string[], string, number][] = [
 			[["memory", "retire", "nope"], "NOT_FOUND", 1],
+			[["memory", "holdout", "--min-runs", "0"], "CONFIG_INVALID", 2],
 			[["memory", "add", "x", "--scope", "team"], "INVALID_REQUEST", 1],
 			[["memory", "add", "x", "--type", "rule"], "CONFIG_INVALID", 2],
 			[["memory", "add"], "CONFIG_INVALID", 2],

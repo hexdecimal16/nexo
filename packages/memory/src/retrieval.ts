@@ -100,6 +100,28 @@ export function memoryBlock(memories: readonly Pick<MemoryRow, "type" | "scope" 
 	return `${BLOCK_HEADER}\n${dataBlock("memories", memories.map(memoryLine).join("\n"))}`;
 }
 
+/** A stable number in [0, 1) for `key` (32-bit FNV-1a), so a run and a memory always land on the same side of a holdout. */
+export function holdoutDraw(key: string): number {
+	let h = 0x811c9dc5;
+	for (let i = 0; i < key.length; i++) {
+		h ^= key.charCodeAt(i);
+		h = Math.imul(h, 0x01000193);
+	}
+	return (h >>> 0) / 0x1_0000_0000;
+}
+
+/**
+ * Splits retrieved memories into those shown and those withheld for the holdout comparison: a memory is withheld when
+ * the draw for `<runKey>:<memory id>` is below `share`. A share of 0 withholds nothing. Withheld memories are not
+ * replaced, so the runs that show a memory and the runs that withhold it differ only in that memory.
+ */
+export function splitHoldout<T extends { memory: { id: string } }>(selected: readonly T[], share: number, runKey: string): { shown: T[]; withheld: T[] } {
+	const shown: T[] = [];
+	const withheld: T[] = [];
+	for (const r of selected) (share > 0 && holdoutDraw(`${runKey}:${r.memory.id}`) < share ? withheld : shown).push(r);
+	return { shown, withheld };
+}
+
 export interface RetrieveOptions extends RankOptions {
 	query: string;
 	scopes: readonly string[];

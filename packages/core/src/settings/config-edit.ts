@@ -223,6 +223,12 @@ const SETTING_LIST: readonly Omit<SettingDefinition, "group">[] = [
 		description: "Most tokens of retrieved memories added to a prompt",
 		type: { kind: "number", integer: true, min: 0 },
 	},
+	{
+		key: "memory.holdout",
+		label: "Memory holdout",
+		description: "Share of retrieved memories withheld from each run (0 to 1), so nexo memory holdout can show which ones help; 0 is off",
+		type: { kind: "number", integer: false, min: 0, max: 1 },
+	},
 ];
 
 /** Every setting the settings screen and `nexo settings` can edit: group by group (SETTING_GROUPS), listed order within a group. */

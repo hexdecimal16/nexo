@@ -1,4 +1,4 @@
-import { memoryBlock, type RetrieveOptions, retrieveMemories } from "@nexo/memory";
+import { memoryBlock, type RetrieveOptions, retrieveMemories, splitHoldout } from "@nexo/memory";
 import { dataBlock } from "@nexo/scorers";
 import { type ArtifactRow, getActiveArtifact, hasLiveMemories, listPlaybookItems, type PlaybookItemRow, renderPlaybook } from "@nexo/store";
 import { toErrorPayload } from "@nexo/telemetry";
@@ -68,8 +68,18 @@ function rankOptions(config: NexoConfig, now: Date): Pick<RetrieveOptions, "weig
  * Retrieval at run start (spec §8.3): embeds the instruction when `models.embedding` is set and `scopes` have a live
  * memory (charged to the run through `deps`; a failure falls back to FTS relevance), ranks the live memories of `scopes`, and records a `memory_read` span
  * with the chosen ids and scores. Never throws for a retrieval problem: the run goes on without memories.
+ *
+ * With `holdout.share` above 0 (`memory.holdout`), each chosen memory is withheld from this run with that probability,
+ * drawn from `holdout.key` (the run id) and the memory id. The span records the share and the withheld ids, so
+ * `nexo memory holdout` can compare judge scores of runs that saw a memory with runs that did not. Withheld ids still
+ * join `ids`, so load_skill does not bring them back.
  */
-export async function retrieveRunMemories(deps: ChargedCallDeps, instruction: string, scopes: readonly string[]): Promise<RunMemoryContext> {
+export async function retrieveRunMemories(
+	deps: ChargedCallDeps,
+	instruction: string,
+	scopes: readonly string[],
+	holdout: { share: number; key: string } = { share: 0, key: "" },
+): Promise<RunMemoryContext> {
 	const { config, db, logger, redact } = deps.env.deps;
 	if (!config.memory.enabled || config.memory.maxTokens <= 0) return emptyMemoryContext();
 	const spanId = deps.recorder.start({ kind: "memory_read", name: "retrieve", parentSpanId: deps.parentSpanId, attrs: { scopes } });
@@ -100,18 +110,20 @@ export async function retrieveRunMemories(deps: ChargedCallDeps, instruction: st
 			}
 		}
 		const result = retrieveMemories(db, { ...rankOptions(config, deps.env.now()), query: instruction, scopes, maxTokens: config.memory.maxTokens, embedding });
-		const memories = result.selected.map((r) => r.memory);
+		const { shown, withheld } = splitHoldout(result.selected, holdout.share, holdout.key);
+		const memories = shown.map((r) => r.memory);
 		deps.recorder.finish(spanId, {
 			status: "ok",
 			attrs: {
 				mode: result.mode,
 				candidates: result.candidates,
-				selected: result.selected.map((r) => ({ id: r.memory.id, score: Number(r.score.toFixed(4)), relevance: Number(r.relevance.toFixed(4)) })),
+				selected: shown.map((r) => ({ id: r.memory.id, score: Number(r.score.toFixed(4)), relevance: Number(r.relevance.toFixed(4)) })),
+				...(holdout.share > 0 ? { holdout: holdout.share, withheld: withheld.map((r) => r.memory.id) } : {}),
 				...(embeddingError ? { embeddingError } : {}),
 				...(embeddingCached ? { embeddingCached: true } : {}),
 			},
 		});
-		return { block: memoryBlock(memories), ids: new Set(memories.map((m) => m.id)), query: instruction, embedding };
+		return { block: memoryBlock(memories), ids: new Set(result.selected.map((r) => r.memory.id)), query: instruction, embedding };
 	} catch (error) {
 		deps.recorder.finish(spanId, { status: "error", attrs: { error: redact(toErrorPayload(error)) } });
 		if (deps.signal.aborted) throw error;
