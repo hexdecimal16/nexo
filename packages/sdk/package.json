@@ -1,16 +1,16 @@
 {
   "name": "@nexo/sdk",
-  "version": "0.4.38",
+  "version": "0.4.39",
   "private": true,
   "type": "module",
   "exports": { ".": "./src/index.ts" },
   "dependencies": {
     "@earendil-works/pi-ai": "1.8.0",
-    "@nexo/core": "0.4.38",
-    "@nexo/mcp": "0.4.38",
-    "@nexo/skills": "0.4.38",
-    "@nexo/store": "0.4.38",
-    "@nexo/telemetry": "0.4.38",
-    "@nexo/tools": "0.4.38"
+    "@nexo/core": "0.4.39",
+    "@nexo/mcp": "0.4.39",
+    "@nexo/skills": "0.4.39",
+    "@nexo/store": "0.4.39",
+    "@nexo/telemetry": "0.4.39",
+    "@nexo/tools": "0.4.39"
   }
 }
