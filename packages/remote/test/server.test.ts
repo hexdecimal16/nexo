@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,7 +45,7 @@ async function setup(authOptions: Partial<RemoteAuthOptions> = {}) {
 		await hub.close();
 		db.close();
 	});
-	return { port: server.port, hub, sessions, project, log };
+	return { port: server.port, hub, sessions, project, log, dir, db };
 }
 
 /** Signs in and returns the `Cookie` header value. */
@@ -216,6 +216,99 @@ describe("nexo remote server", () => {
 		expect((await raw(port, "/api/sessions", { headers: { cookie } })).status).toBe(401);
 	});
 
+	it("serves a session's outputs and project files to a signed-in phone and nothing outside them", async () => {
+		const { port, project, dir, db } = await setup();
+		const outputs = join(dir, "SESS1", "outputs");
+		mkdirSync(join(outputs, "takes"), { recursive: true });
+		const audio = Buffer.from(Array.from({ length: 100 }, (_, i) => i));
+		writeFileSync(join(outputs, "act1.mp3"), audio);
+		writeFileSync(join(outputs, "report.md"), "# Check\nkey hunter2\n");
+		writeFileSync(join(outputs, "data.bin"), Buffer.from([1, 0, 2]));
+		writeFileSync(join(outputs, "scan.pdf"), Buffer.concat([Buffer.from("%PDF-1.7\n%"), Buffer.from([0xe2, 0xe3, 0xcf, 0xd3]), Buffer.from("\n1 0 obj\n")]));
+		writeFileSync(join(outputs, "euros.txt"), "€".repeat(3000));
+		writeFileSync(join(outputs, ".hidden"), "x");
+		writeFileSync(join(dir, "outside.txt"), "outside");
+		symlinkSync(join(dir, "outside.txt"), join(outputs, "escape.txt"));
+		mkdirSync(join(project, "src"));
+		writeFileSync(join(project, "src", "app.ts"), "export {};\n");
+		writeFileSync(join(project, ".env"), "TOKEN=1");
+		writeFileSync(join(project, "api-token.txt"), "t");
+		const files = (p?: string) => `/api/sessions/SESS1/files${p === undefined ? "" : `?path=${encodeURIComponent(p)}`}`;
+		const rawPath = (p: string, id = "SESS1") => `/api/sessions/${id}/raw?path=${encodeURIComponent(p)}`;
+		expect((await raw(port, files())).status).toBe(401);
+		expect((await raw(port, rawPath(join(outputs, "act1.mp3")))).status).toBe(401);
+		const cookie = await login(port);
+		const get = (path: string, headers: Record<string, string> = {}) => raw(port, path, { headers: { cookie, ...headers } });
+
+		expect((await get(files())).json()).toEqual({
+			kind: "roots",
+			roots: [
+				{ kind: "outputs", path: outputs, label: "~/SESS1/outputs", exists: true },
+				{ kind: "project", path: project, label: "~/project", exists: true },
+			],
+		});
+		const listing = (await get(files(outputs))).json();
+		expect(listing).toMatchObject({ kind: "dir", path: outputs, parent: null, label: "~/SESS1/outputs", truncated: false });
+		expect(listing.entries.map((e: { name: string; kind: string }) => `${e.kind}:${e.name}`)).toEqual(expect.arrayContaining(["dir:takes", "file:act1.mp3", "file:report.md", "file:data.bin"]));
+		expect(listing.entries[0].name).toBe("takes");
+		expect(listing.entries.some((e: { name: string }) => e.name === ".hidden")).toBe(false);
+		expect((await get(files(join(outputs, "act1.mp3")))).json()).toMatchObject({ kind: "file", view: "audio", size: 100, parent: outputs, name: "act1.mp3" });
+		expect((await get(files(join(outputs, "report.md")))).json().view).toBe("markdown");
+		expect((await get(files(join(outputs, "data.bin")))).json().view).toBe("other");
+		expect((await get(files("~/project/src/app.ts"))).json()).toMatchObject({ kind: "file", view: "text", path: join(project, "src", "app.ts"), root: { kind: "project" } });
+		const projectListing = (await get(files(project))).json();
+		expect(projectListing.entries.map((e: { name: string }) => e.name)).toEqual(["src"]);
+
+		const whole = await get(rawPath(join(outputs, "act1.mp3")));
+		expect(whole.status).toBe(200);
+		expect(whole.headers["content-type"]).toBe("audio/mpeg");
+		expect(whole.headers["accept-ranges"]).toBe("bytes");
+		const part = await get(rawPath(join(outputs, "act1.mp3")), { range: "bytes=10-19" });
+		expect(part.status).toBe(206);
+		expect(part.headers["content-range"]).toBe("bytes 10-19/100");
+		const text = await get(rawPath(join(outputs, "report.md")));
+		expect(String(text.headers["content-type"])).toContain("text/plain");
+		expect(String(text.headers["content-security-policy"])).toContain("sandbox");
+		expect(text.text).toBe("# Check\nkey [redacted]\n");
+		const binary = await get(rawPath(join(outputs, "data.bin")));
+		expect(binary.headers["content-type"]).toBe("application/octet-stream");
+		expect(String(binary.headers["content-disposition"])).toContain('attachment; filename="data.bin"');
+		expect((await get(files(join(outputs, "scan.pdf")))).json().view).toBe("other");
+		expect((await get(rawPath(join(outputs, "scan.pdf")))).headers["content-type"]).toBe("application/octet-stream");
+		expect((await get(files(join(outputs, "euros.txt")))).json().view).toBe("text");
+		const download = await get(`${rawPath(join(outputs, "report.md"))}&download=1`);
+		expect(download.text).toBe("# Check\nkey hunter2\n");
+		expect(String(download.headers["content-disposition"])).toContain('attachment; filename="report.md"');
+		const audioDownload = await get(`${rawPath(join(outputs, "act1.mp3"))}&download=1`);
+		expect(audioDownload.status).toBe(200);
+		expect(audioDownload.headers["content-length"]).toBe("100");
+		expect(String(audioDownload.headers["content-disposition"])).toContain('attachment; filename="act1.mp3"');
+
+		const refused = async (path: string, status: number) => {
+			const res = await get(path);
+			expect(res.status, path).toBe(status);
+			return res.json().error.message as string;
+		};
+		expect(await refused(rawPath(join(dir, "outside.txt")), 403)).toContain("outside this session's folders");
+		expect(await refused(rawPath(join(outputs, "escape.txt")), 403)).toContain("outside this session's folders");
+		expect(await refused(rawPath(`${outputs}/../../outside.txt`), 403)).toContain("outside");
+		expect(await refused(rawPath(join(project, ".env")), 403)).toContain("hidden");
+		expect(await refused(rawPath(join(project, "api-token.txt")), 403)).toContain("credentials");
+		expect(await refused(rawPath("/etc/hosts"), 403)).toContain("outside");
+		expect(await refused(rawPath("report.md"), 400)).toContain("not an absolute path");
+		expect(await refused(rawPath(join(outputs, "missing.mp3")), 404)).toContain("No file or folder");
+		expect(await refused(rawPath(join(outputs, "takes")), 403)).toContain("not a regular file");
+		expect(await refused("/api/sessions/SESS1/raw", 400)).toContain("path is required");
+		expect(await refused(rawPath(join(outputs, "act1.mp3"), "NOSUCH"), 404)).toContain("does not exist");
+
+		// A session started in the home directory serves only its outputs, not the whole home.
+		upsertSessionRow(db, { id: "HOMESESS", title: "t", cwd: dir, status: "active", budgetUsd: 5, costUsd: 0, turns: 0, createdAt: "2026-12-11T08:00:00.000Z", updatedAt: "2026-12-11T08:00:00.000Z", dirPath: join(dir, "HOMESESS") });
+		const home = (await get("/api/sessions/HOMESESS/files")).json();
+		expect(home.roots).toEqual([{ kind: "outputs", path: join(dir, "HOMESESS", "outputs"), label: "~/HOMESESS/outputs", exists: false }]);
+		expect(await refused(rawPath(join(dir, "outside.txt"), "HOMESESS"), 403)).toContain("outside");
+		expect(await refused(rawPath(join(dir, "HOMESESS", "outputs", "a.mp3"), "HOMESESS"), 404)).toContain("No file or folder");
+	});
+
 	it("serves the pages with the page CSP and their scripts type-stripped", async () => {
 		const { port } = await setup();
 		const page = await raw(port, "/");
@@ -227,7 +320,7 @@ describe("nexo remote server", () => {
 		expect(script.status).toBe(200);
 		expect(String(script.headers["content-type"])).toContain("text/javascript");
 		expect(script.text).not.toContain("interface ThinkingView");
-		for (const path of ["/signin.html", "/chat.html", "/remote.css", "/lib/markdown.ts"]) expect((await raw(port, path)).status, path).toBe(200);
+		for (const path of ["/signin.html", "/chat.html", "/files.html", "/pages/files.ts", "/lib/paths.ts", "/remote.css", "/lib/markdown.ts"]) expect((await raw(port, path)).status, path).toBe(200);
 		expect((await raw(port, "/../package.json")).status).toBe(404);
 	});
 });

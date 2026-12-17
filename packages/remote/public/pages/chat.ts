@@ -2,8 +2,9 @@ import "../lib/icons.ts";
 import { ApiError, api, errorText } from "../lib/api.ts";
 import { $, el, icon } from "../lib/dom.ts";
 import { clock, duration, plural, shortDuration, usd } from "../lib/format.ts";
-import { renderMarkdown } from "../lib/markdown.ts";
-import type { AnswerRequest, ApprovalChoice, PendingPrompt, QueuedItem, RemoteEvent, ReturnedDraft, SendResponse, SessionSnapshot, StopResponse, StreamEvent, ToolState, TurnsPage } from "../lib/types.ts";
+import { type MarkdownOptions, renderMarkdown } from "../lib/markdown.ts";
+import { fileHref } from "../lib/paths.ts";
+import type { AnswerRequest, ApprovalChoice, FilesResponse, PendingPrompt, QueuedItem, RemoteEvent, ReturnedDraft, SendResponse, SessionSnapshot, StopResponse, StreamEvent, ToolState, TurnsPage } from "../lib/types.ts";
 
 type BlockEvent = Extract<RemoteEvent, { type: "block" }>;
 type ToolEvent = Extract<RemoteEvent, { type: "tool" }>;
@@ -87,6 +88,22 @@ let reloadTimer = 0;
 let backoffMs = 3000;
 let errorTimer = 0;
 let bannerTimer = 0;
+/** Links paths in answers to the files page once the session's served folders are known. */
+let markdownOptions: MarkdownOptions = {};
+
+$<HTMLAnchorElement>("files").href = fileHref(sessionId);
+
+/** Fetches the session's served folders once. On failure paths stay plain text and the next load tries again. */
+async function loadFileRoots(): Promise<void> {
+	if (markdownOptions.files) return;
+	try {
+		const res = await api<FilesResponse>(`${base}/files`);
+		const roots = res.roots.map(({ path, label }) => ({ path, label }));
+		markdownOptions = { files: { roots, href: (path) => fileHref(sessionId, path) } };
+	} catch {
+		// Answers still render, without file links.
+	}
+}
 
 function store(kind: "local" | "session"): Storage | null {
 	try {
@@ -176,7 +193,7 @@ function renderBlock(e: BlockEvent, target: Node): void {
 			blocks.set(e.blockId, view);
 			target.appendChild(view.node);
 		}
-		view.node.replaceChildren(renderMarkdown(e.text));
+		view.node.replaceChildren(renderMarkdown(e.text, markdownOptions));
 		return;
 	}
 	let view = existing?.kind === "thinking" ? existing : undefined;
@@ -807,7 +824,7 @@ async function load(): Promise<void> {
 	clearTimeout(reloadTimer);
 	let snap: SessionSnapshot;
 	try {
-		snap = await api<SessionSnapshot>(base);
+		[snap] = await Promise.all([api<SessionSnapshot>(base), loadFileRoots()]);
 	} catch (error) {
 		if (error instanceof ApiError && error.status === 401) return;
 		if (error instanceof ApiError && error.code === "OFFLINE") {

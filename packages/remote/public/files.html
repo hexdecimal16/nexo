@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f7f4">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111515">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="nexo">
+<title>nexo remote · files</title>
+<link rel="stylesheet" href="/remote.css">
+<link rel="icon" href="data:,">
+<script type="module" src="/lib/theme.ts"></script>
+<script type="module" src="/pages/files.ts"></script>
+</head>
+<body>
+<div class="screen">
+	<header class="appbar">
+		<a class="iconbtn" id="up" href="/" aria-label="Up one folder"><svg width="22" height="22" aria-hidden="true"><use href="#i-back"/></svg></a>
+		<div class="title">
+			<b id="title">Files</b>
+			<span class="sub"><span id="where"></span></span>
+		</div>
+		<a class="iconbtn" id="chat" href="/" aria-label="Back to the chat"><svg width="22" height="22" aria-hidden="true"><use href="#i-chat"/></svg></a>
+	</header>
+	<main class="pad">
+		<div id="error" class="inline-error" role="alert" hidden><svg width="16" height="16" aria-hidden="true"><use href="#i-alert"/></svg><span id="error-text"></span></div>
+		<div id="view"><p class="empty">Loading…</p></div>
+	</main>
+</div>
+</body>
+</html>

@@ -8,6 +8,7 @@ import { NexoError, type Redactor } from "@nexo/telemetry";
 import { createStaticServer, SECURITY_HEADERS, sendError, sendJson } from "@nexo/web";
 import type { LoginResponse, OpenIn, ProjectsResponse, SessionItem, SessionListResponse, StatusResponse } from "../public/lib/types.ts";
 import { clearedCookie, cookieToken, type RemoteAuth, sessionCookie } from "./auth.ts";
+import { filesResponse, serveSessionFile } from "./files.ts";
 import type { RemoteHub } from "./hub.ts";
 import { homeLabel } from "./render.ts";
 
@@ -140,6 +141,7 @@ function sendUnauthorized(res: ServerResponse): void {
  * Starts the phone server on 127.0.0.1 only; Tailscale Serve forwards the phone's HTTPS requests to it.
  * - Every request's Host must be 127.0.0.1, localhost or one of `extraHosts`, which blocks DNS rebinding.
  * - Every `/api/*` route except status and login needs a signed-in phone's cookie, GETs included.
+ * - Session files are served only from the session's outputs and project folders (see files.ts).
  * - Every request that changes something needs the `x-nexo-remote: 1` header and, when one is sent, an allowed Origin.
  * The pages and their scripts hold no data, so they are served without sign-in.
  */
@@ -302,6 +304,13 @@ export async function startRemoteServer(options: RemoteServerOptions): Promise<R
 		res.on("close", end);
 	};
 
+	// Files are read from the index row, so they open without opening the session, even while another program has it.
+	const sessionRow = (id: string): SessionRow => {
+		const row = getSessionRow(db, id);
+		if (!row) throw new NexoError({ code: "NOT_FOUND", message: `Session ${id} does not exist`, context: { id } });
+		return row;
+	};
+
 	const sessionRoute = async (req: IncomingMessage, res: ServerResponse, method: string, path: string, url: URL): Promise<void> => {
 		const match = SESSION_ROUTE.exec(path);
 		if (!match) throw notFound(path);
@@ -342,6 +351,18 @@ export async function startRemoteServer(options: RemoteServerOptions): Promise<R
 				const body = await readJsonBody(req);
 				await hub.answer(id, body);
 				sendJson(res, 200, { ok: true });
+				return;
+			}
+			case "files":
+				only(method, "GET", path);
+				sendJson(res, 200, filesResponse(sessionRow(id), url.searchParams.get("path"), { home, redact }));
+				return;
+			case "raw": {
+				only(method, "GET", path);
+				const file = url.searchParams.get("path");
+				if (!file) throw invalid("path is required: the file to send");
+				const range = req.headers.range;
+				serveSessionFile(res, sessionRow(id), file, { home, redact, range: typeof range === "string" ? range : undefined, download: url.searchParams.get("download") === "1" });
 				return;
 			}
 			case "queue":

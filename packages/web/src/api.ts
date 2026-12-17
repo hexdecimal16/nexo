@@ -474,7 +474,8 @@ export function serveRunFile(ctx: ApiContext, res: ServerResponse, id: string, r
  */
 const MEDIA_CSP = "default-src 'none'; media-src 'self'; img-src 'self'";
 
-function serveMedia(res: ServerResponse, fd: number, size: number, type: string, rangeHeader: string | undefined): void {
+/** Serves an open media file under its own type with single-range support, so audio and video can seek. Closes `fd`. */
+export function serveMedia(res: ServerResponse, fd: number, size: number, type: string, rangeHeader: string | undefined): void {
 	const base = { ...SECURITY_HEADERS, "content-type": type, "content-security-policy": MEDIA_CSP, "cache-control": "no-store", "accept-ranges": "bytes" };
 	const range = parseRange(rangeHeader, size);
 	if (range === "unsatisfiable") {

@@ -41,6 +41,19 @@ export function clock(iso: string | null): string {
 	return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+/** `512 B`, `4.6 KB`, `12 MB`: file sizes on the files page. */
+export function bytes(count: number): string {
+	if (count < 1024) return `${count} B`;
+	const units = ["KB", "MB", "GB", "TB"];
+	let value = count / 1024;
+	let unit = 0;
+	while (value >= 1024 && unit < units.length - 1) {
+		value /= 1024;
+		unit += 1;
+	}
+	return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
+}
+
 export function plural(count: number, one: string, many: string): string {
 	return `${count} ${count === 1 ? one : many}`;
 }

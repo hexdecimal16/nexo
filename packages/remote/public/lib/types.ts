@@ -68,6 +68,50 @@ export interface ProjectsResponse {
 	projects: ProjectItem[];
 }
 
+/** A folder nexo remote serves a session's files from. */
+export interface FileRootItem {
+	/** `outputs`: the session's outputs folder. `project`: the folder the session runs in. */
+	kind: "outputs" | "project";
+	/** The absolute folder, as nexo writes it in answers. */
+	path: string;
+	/** The folder with the home directory written as `~`. */
+	label: string;
+	/** False until the session writes its first output. */
+	exists: boolean;
+}
+
+/** How the files page shows a file. `other` has no preview, only a download. */
+export type FileView = "audio" | "video" | "image" | "markdown" | "text" | "other";
+
+export interface FileEntry {
+	name: string;
+	/** Absolute path, sent back unchanged to open the entry. */
+	path: string;
+	kind: "dir" | "file";
+	size: number;
+	modifiedAt: string;
+}
+
+/** What a folder and a file response share. */
+export interface FileBase {
+	roots: FileRootItem[];
+	/** The served folder the path is in. */
+	root: FileRootItem;
+	path: string;
+	/** The path with the home directory written as `~`. */
+	label: string;
+	name: string;
+	/** The folder above; null for a root. */
+	parent: string | null;
+	modifiedAt: string;
+}
+
+/** `GET /api/sessions/:id/files?path=`: the served folders without a path, else a folder listing or one file's details. */
+export type FilesResponse =
+	| { kind: "roots"; roots: FileRootItem[] }
+	| ({ kind: "dir"; entries: FileEntry[]; truncated: boolean } & FileBase)
+	| ({ kind: "file"; size: number; view: FileView } & FileBase);
+
 export interface CreateSessionResponse {
 	id: string;
 }

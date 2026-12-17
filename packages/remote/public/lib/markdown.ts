@@ -1,34 +1,62 @@
 import { el } from "./dom.ts";
+import { type PathRoot, pathSpans, servable } from "./paths.ts";
 
 // A small Markdown renderer for the model's answers, built with DOM calls only: text is never parsed as HTML.
 // It covers what answers use: paragraphs, headings, fenced code, lists, quotes, tables, inline code, bold, italics
-// and http(s) links.
+// and links. With `files` set, paths to the session's files become links to the files page.
 
-const INLINE = /`([^`]+)`|\*\*(.+?)\*\*|\*(\S(?:.*?\S)?)\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+const INLINE = /`([^`]+)`|\*\*(.+?)\*\*|\*(\S(?:.*?\S)?)\*|\[([^\]]+)\]\(((?:https?:\/\/|\/|~\/)[^\s)]+)\)/g;
 const BULLET = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
 const TABLE_ROW = /^\s*\|.*\|\s*$/;
 const TABLE_RULE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
 
-function inline(text: string, parent: Node): void {
+export interface MarkdownOptions {
+	/** The session's served folders and the page a path in them opens; absent, paths stay text. */
+	files?: { roots: readonly PathRoot[]; href: (path: string) => string };
+}
+
+/** Plain text, with every path to a session file as a link. */
+function plain(text: string, parent: Node, options: MarkdownOptions): void {
+	const files = options.files;
+	let last = 0;
+	if (files) {
+		for (const span of pathSpans(text, files.roots)) {
+			if (span.start > last) parent.appendChild(document.createTextNode(text.slice(last, span.start)));
+			parent.appendChild(el("a", { class: "file-link", href: files.href(span.path) }, span.path));
+			last = span.end;
+		}
+	}
+	if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+}
+
+function inline(text: string, parent: Node, options: MarkdownOptions): void {
+	const files = options.files;
 	let last = 0;
 	for (const m of text.matchAll(INLINE)) {
 		const at = m.index ?? 0;
-		if (at > last) parent.appendChild(document.createTextNode(text.slice(last, at)));
-		if (m[1] !== undefined) parent.appendChild(el("code", {}, m[1]));
-		else if (m[2] !== undefined) {
+		if (at > last) plain(text.slice(last, at), parent, options);
+		if (m[1] !== undefined) {
+			const code = el("code", {}, m[1]);
+			// A code span that is a whole path, such as `~/Projects/x/report.md`, may hold spaces.
+			const path = m[1].trim();
+			parent.appendChild(files && servable(path, files.roots) ? el("a", { class: "file-link", href: files.href(path) }, code) : code);
+		} else if (m[2] !== undefined) {
 			const strong = el("strong");
-			inline(m[2], strong);
+			inline(m[2], strong, options);
 			parent.appendChild(strong);
 		} else if (m[3] !== undefined) {
 			const em = el("em");
-			inline(m[3], em);
+			inline(m[3], em, options);
 			parent.appendChild(em);
 		} else if (m[4] !== undefined && m[5] !== undefined) {
-			parent.appendChild(el("a", { href: m[5], rel: "noreferrer noopener", target: "_blank" }, m[4]));
+			const target = m[5];
+			if (/^https?:/.test(target)) parent.appendChild(el("a", { href: target, rel: "noreferrer noopener", target: "_blank" }, m[4]));
+			else if (files && servable(target, files.roots)) parent.appendChild(el("a", { class: "file-link", href: files.href(target) }, m[4]));
+			else parent.appendChild(document.createTextNode(m[4]));
 		}
 		last = at + m[0].length;
 	}
-	if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+	if (last < text.length) plain(text.slice(last), parent, options);
 }
 
 function cells(row: string): string[] {
@@ -41,7 +69,7 @@ function cells(row: string): string[] {
 }
 
 /** The Markdown text as DOM nodes. */
-export function renderMarkdown(source: string): DocumentFragment {
+export function renderMarkdown(source: string, options: MarkdownOptions = {}): DocumentFragment {
 	const out = document.createDocumentFragment();
 	const lines = source.replace(/\r\n?/g, "\n").split("\n");
 	const at = (i: number): string => lines[i] ?? "";
@@ -49,7 +77,7 @@ export function renderMarkdown(source: string): DocumentFragment {
 	const flush = (): void => {
 		if (para.length === 0) return;
 		const p = el("p");
-		inline(para.join(" "), p);
+		inline(para.join(" "), p, options);
 		out.append(p);
 		para = [];
 	};
@@ -79,7 +107,7 @@ export function renderMarkdown(source: string): DocumentFragment {
 		if (heading) {
 			flush();
 			const h = el("p", { class: "md-h" });
-			inline(heading[1] ?? "", h);
+			inline(heading[1] ?? "", h, options);
 			out.append(h);
 			i += 1;
 			continue;
@@ -89,7 +117,7 @@ export function renderMarkdown(source: string): DocumentFragment {
 			const head = el("tr");
 			for (const cell of cells(text)) {
 				const th = el("th");
-				inline(cell, th);
+				inline(cell, th, options);
 				head.append(th);
 			}
 			const body = el("tbody");
@@ -98,7 +126,7 @@ export function renderMarkdown(source: string): DocumentFragment {
 				const tr = el("tr");
 				for (const cell of cells(at(i))) {
 					const td = el("td");
-					inline(cell, td);
+					inline(cell, td, options);
 					tr.append(td);
 				}
 				body.append(tr);
@@ -118,12 +146,12 @@ export function renderMarkdown(source: string): DocumentFragment {
 				if (m) {
 					const depth = Math.min(3, Math.floor((m[1] ?? "").replace(/\t/g, "  ").length / 2));
 					item = el("li", depth > 0 ? { class: `lv${depth}` } : {});
-					inline(m[3] ?? "", item);
+					inline(m[3] ?? "", item, options);
 					list.append(item);
 				} else if (item && current.trim() && /^\s{2,}/.test(current)) {
 					// An indented line without a marker continues the item above it.
 					item.append(" ");
-					inline(current.trim(), item);
+					inline(current.trim(), item, options);
 				} else break;
 				i += 1;
 			}
@@ -138,7 +166,7 @@ export function renderMarkdown(source: string): DocumentFragment {
 				i += 1;
 			}
 			const quote = el("blockquote");
-			inline(quoted.join(" "), quote);
+			inline(quoted.join(" "), quote, options);
 			out.append(quote);
 			continue;
 		}
