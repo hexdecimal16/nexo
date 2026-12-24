@@ -1,13 +1,13 @@
 {
   "name": "@nexo/skills",
-  "version": "0.4.39",
+  "version": "0.4.40",
   "private": true,
   "type": "module",
   "exports": { ".": "./src/index.ts" },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.11.0",
-    "@nexo/router": "0.4.39",
-    "@nexo/telemetry": "0.4.39",
+    "@nexo/router": "0.4.40",
+    "@nexo/telemetry": "0.4.40",
     "typebox": "1.3.27",
     "yaml": "2.9.1"
   }
