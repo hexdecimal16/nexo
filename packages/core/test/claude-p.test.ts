@@ -41,6 +41,10 @@ describe("claude-p provider", () => {
 		expect(models.getModel(CLAUDE_P_PROVIDER, "opus")).toMatchObject({ provider: "claude-p", api: "claude-p" });
 		expect(models.getModel(CLAUDE_P_PROVIDER, "claude-sonnet-5-5")?.contextWindow).toBeGreaterThan(0);
 		expect(models.getModel("anthropic", "claude-sonnet-5-5")).toBeDefined();
+		for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+			expect(models.getModel(CLAUDE_P_PROVIDER, id), id).toBeDefined();
+			expect(models.getModel("anthropic", id), id).toBeDefined();
+		}
 	});
 
 	it("streams text with Claude's tools off, the system prompt in a file and usage from the result", async () => {
