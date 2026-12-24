@@ -16,6 +16,7 @@ export * from "./learn/job.ts";
 export * from "./learn/worker.ts";
 export * from "./providers/agy-p.ts";
 export * from "./providers/claude-p.ts";
+export { CLI_MODELS_TTL_MS, type CliModel, type RefreshCliModelsOptions } from "./providers/cli-models.ts";
 export * from "./providers/codex-p.ts";
 export * from "./providers/kiro-p.ts";
 export * from "./providers/models.ts";

@@ -4,6 +4,7 @@ import { ensureNexoDirs, resolveNexoPaths } from "@nexo/store";
 import { NexoError } from "@nexo/telemetry";
 import { nonInteractivePrompter } from "@nexo/tools";
 import { type CliIO, type CliOptions, type CliStdio, EXIT_SIGINT, exitCodeFor, printError, requireTerminal, usageError } from "./common.ts";
+import { ensureNamedModels, refreshCliModelsInBackground } from "./cli-models.ts";
 import { createTtyLineAsker } from "./review.ts";
 import { createRuntime } from "./runtime.ts";
 import { readHiddenKey } from "./settings.ts";
@@ -36,7 +37,7 @@ function clean(text: string, max: number): string {
 	return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
-async function initBody(args: string[], io: CliIO, options: CliOptions, stdio: CliStdio): Promise<number> {
+async function initBody(args: string[], io: CliIO, options: CliOptions, stdio: CliStdio, cleanup: (() => void)[]): Promise<number> {
 	const { values } = parseArgs({
 		args,
 		options: { yes: { type: "boolean" }, s1: { type: "string" }, s2: { type: "string" }, "skip-test": { type: "boolean" } },
@@ -47,7 +48,8 @@ async function initBody(args: string[], io: CliIO, options: CliOptions, stdio: C
 	const signal = options.signal;
 	const paths = resolveNexoPaths(env);
 	ensureNexoDirs(paths);
-	const settings: Settings = createSettings({ paths, cwd, env, models: options.models ?? nexoModels() });
+	const models = options.models ?? nexoModels(paths);
+	const settings: Settings = createSettings({ paths, cwd, env, models });
 	const say = (text: string): void => {
 		io.stderr.write(`${text}\n`);
 	};
@@ -87,7 +89,7 @@ async function initBody(args: string[], io: CliIO, options: CliOptions, stdio: C
 	};
 
 	say(WELCOME);
-	const catalog = settings.modelCatalog();
+	if (!yes) cleanup.push(refreshCliModelsInBackground(models));
 
 	for (const role of status.missingModels) {
 		const key = `models.${role}`;
@@ -98,11 +100,12 @@ async function initBody(args: string[], io: CliIO, options: CliOptions, stdio: C
 			continue;
 		}
 		say(`\nChoose the ${role} model (${role === "s1" ? "the default, used for most work" : "the stronger model used when s1 needs help"}).`);
-		say(`Providers: ${catalog.map((p) => p.provider).join(", ")}`);
+		say(`Providers: ${settings.modelCatalog().map((p) => p.provider).join(", ")}`);
 		let chosen = false;
 		for (let attempt = 0; attempt < 3 && !chosen; attempt++) {
 			const provider = await ask("Provider: ");
-			const found = catalog.find((p) => p.provider === provider);
+			// Read again for each answer: the CLIs may have listed their models meanwhile.
+			const found = settings.modelCatalog().find((p) => p.provider === provider);
 			if (found) {
 				say(found.models.slice(0, CATALOG_LINES).map((m) => `  ${m.ref}`).join("\n"));
 				if (found.models.length > CATALOG_LINES) say(`  … ${found.models.length - CATALOG_LINES} more`);
@@ -173,7 +176,8 @@ async function initBody(args: string[], io: CliIO, options: CliOptions, stdio: C
 	}
 
 	say(`\nTest call on s1 (budget $${TEST_BUDGET_USD.toFixed(2)})…`);
-	const runtime = createRuntime({ env, cwd, prompter: nonInteractivePrompter, models: options.models });
+	await ensureNamedModels(models, settings, io, { signal });
+	const runtime = createRuntime({ env, cwd, prompter: nonInteractivePrompter, models });
 	let result: Awaited<ReturnType<typeof runtime.engine.run>>;
 	try {
 		result = await runtime.engine.run({ instruction: "Reply with the single word: ready", model: "s1", budgetUsd: TEST_BUDGET_USD }, signal);
@@ -198,13 +202,16 @@ async function initBody(args: string[], io: CliIO, options: CliOptions, stdio: C
  * nothing is prompted: models come from flags and a missing key is a warning, so the test call decides the exit code.
  */
 export async function initCommand(args: string[], io: CliIO, options: CliOptions, stdio: CliStdio): Promise<number> {
+	const cleanup: (() => void)[] = [];
 	try {
-		return await initBody(args, io, options, stdio);
+		return await initBody(args, io, options, stdio, cleanup);
 	} catch (error) {
 		if (error instanceof Cancelled) {
 			io.stderr.write("cancelled\n");
 			return EXIT_SIGINT;
 		}
 		throw error;
+	} finally {
+		for (const stop of cleanup) stop();
 	}
 }

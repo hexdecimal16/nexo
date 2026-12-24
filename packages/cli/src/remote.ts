@@ -26,6 +26,7 @@ import { ensureNexoDirs, isPidAlive, openDb, recoverCrashedRuns, resolveNexoPath
 import { NexoError } from "@nexo/telemetry";
 import type { Prompter } from "@nexo/tools";
 import type { CliIO, CliOptions, CliStdio } from "./common.ts";
+import { ensureNamedModels, refreshCliModelsInBackground } from "./cli-models.ts";
 import { openLogger } from "./runtime.ts";
 import { readHiddenLine, readPipedKey } from "./settings.ts";
 import { parsePort } from "./ui.ts";
@@ -83,9 +84,9 @@ export async function remoteCommand(args: string[], io: CliIO, options: CliOptio
 	});
 	const env = options.env ?? process.env;
 	const cwd = options.cwd ?? process.cwd();
-	const models = options.models ?? nexoModels();
 	const paths = resolveNexoPaths(env);
 	ensureNexoDirs(paths);
+	const models = options.models ?? nexoModels(paths);
 	const settings = createSettings({ paths, cwd, env, models });
 	const { config } = settings.loadConfig();
 	const configPort = (config as unknown as { remote?: { port?: number } }).remote?.port;
@@ -158,6 +159,8 @@ export async function remoteCommand(args: string[], io: CliIO, options: CliOptio
 	let server: RemoteServer | null = null;
 	let bridge: BridgeServer | null = null;
 	let stopping = false;
+	await ensureNamedModels(models, settings, io, { signal: options.signal });
+	const stopModelRefresh = refreshCliModelsInBackground(models, logger);
 	try {
 		const tailscale = values["no-tailscale"] === true ? null : await detectTailscale({ env });
 		const extraHosts = tailscale?.state === "ready" ? [tailscale.dnsName, `${tailscale.dnsName}:443`] : [];
@@ -197,6 +200,7 @@ export async function remoteCommand(args: string[], io: CliIO, options: CliOptio
 		io.stderr.write("Stopping: ending running turns and closing sessions…\n");
 	} finally {
 		stopping = true;
+		stopModelRefresh();
 		for (const child of children) child.stop();
 		await server?.close();
 		await bridge?.close();

@@ -16,6 +16,8 @@ export interface NexoPaths {
 	promptHistory: string;
 	/** Password hash and signed-in phones of `nexo remote`; written with mode 600. */
 	remote: string;
+	/** The models the Kiro, Antigravity and Codex CLIs last listed; safe to delete. */
+	cliModels: string;
 }
 
 export function resolveNexoPaths(env: NodeJS.ProcessEnv = process.env): NexoPaths {
@@ -32,6 +34,7 @@ export function resolveNexoPaths(env: NodeJS.ProcessEnv = process.env): NexoPath
 		homeRoot: join(home, "home"),
 		promptHistory: join(home, "history.jsonl"),
 		remote: join(home, "remote.json"),
+		cliModels: join(home, "cli-models.json"),
 	};
 }
 

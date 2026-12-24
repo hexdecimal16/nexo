@@ -142,7 +142,7 @@ export function checkSetup(options: Pick<NexoOptions, "home" | "cwd" | "env" | "
 	const env = withHome(options);
 	const cwd = options.cwd ?? process.cwd();
 	const paths = resolveNexoPaths(env);
-	const settings = createSettings({ paths, cwd, env, models: options.models ?? nexoModels(), apiKeys: options.apiKeys });
+	const settings = createSettings({ paths, cwd, env, models: options.models ?? nexoModels(paths), apiKeys: options.apiKeys });
 	return runDoctor({ paths, settings, env, cwd });
 }
 

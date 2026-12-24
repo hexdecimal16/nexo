@@ -13,7 +13,7 @@ export const UI_LEARN_POLL_MS = 5000;
 
 /** A learn worker for the UI process: same models, keys and redaction as `nexo run`; null when learning is off. */
 function uiLearner(options: { env: NodeJS.ProcessEnv; cwd: string; models?: Models }, paths: NexoPaths, db: Db): LearnWorker | null {
-	const models = options.models ?? nexoModels();
+	const models = options.models ?? nexoModels(paths);
 	const settings = createSettings({ paths, cwd: options.cwd, env: options.env, models });
 	const { config, hash } = settings.loadConfig();
 	if (!config.learning.enabled) return null;

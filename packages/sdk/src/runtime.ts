@@ -49,7 +49,7 @@ export interface RuntimeOptions {
 export function createRuntime(options: RuntimeOptions): Runtime {
 	const paths = resolveNexoPaths(options.env);
 	ensureNexoDirs(paths);
-	const models = options.models ?? nexoModels();
+	const models = options.models ?? nexoModels(paths);
 	const settings = createSettings({ paths, cwd: options.cwd, env: options.env, models, overrides: options.overrides, apiKeys: options.apiKeys });
 	const { config, hash } = settings.loadConfig();
 	const redact = settings.redact;

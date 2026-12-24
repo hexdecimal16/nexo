@@ -23,6 +23,7 @@ import {
 	type Usage,
 } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
+import type { CliModel, CliModelLister } from "./cli-models.ts";
 import { NEXT_TURN_NOTE, type PromptPart, partsText, pushText, renderEntries, renderEntryParts, renderTranscriptParts } from "./claude-p.ts";
 import { type ServerProcess, type ServerRequest, type SpawnedProcess, type SpawnRequest, spawnGroup, spawnServer } from "./process-runner.ts";
 import { ReplyTextExtractor } from "./reply-text.ts";
@@ -160,6 +161,57 @@ function codexPModels(): Model<string>[] {
 		input: ["text", "image"],
 	}));
 }
+
+/** Reads `codex debug models`. Models Codex hides from its own picker (reviewers, old versions) are left out. */
+export function parseCodexModels(stdout: string): CliModel[] {
+	const parsed: unknown = JSON.parse(stdout);
+	if (!isCatalog(parsed)) throw new Error("codex printed no model catalog");
+	return parsed.models.flatMap((m) => {
+		if (typeof m.slug !== "string" || m.visibility !== "list") return [];
+		const levels = Array.isArray(m.supported_reasoning_levels) ? (m.supported_reasoning_levels as { effort?: unknown }[]) : [];
+		return [
+			{
+				id: m.slug,
+				...(typeof m.display_name === "string" ? { name: m.display_name } : {}),
+				...(typeof m.context_window === "number" ? { contextWindow: m.context_window } : {}),
+				efforts: levels.flatMap((l) => (typeof l?.effort === "string" ? [l.effort] : [])),
+			},
+		];
+	});
+}
+
+/**
+ * pi-ai's Codex models, which carry prices, plus the ones only the CLI lists yet, at zero cost until pi-ai knows them.
+ * None is dropped: Codex also runs models it hides from its list.
+ */
+function codexPModelsWith(listed: readonly CliModel[]): Model<string>[] {
+	const known = codexPModels();
+	const ids = new Set(known.map((m) => m.id));
+	const added = listed
+		.filter((m) => !ids.has(m.id))
+		.map(({ id, name, contextWindow, efforts = [] }): Model<string> => {
+			const level = (effort: string): string | null => (efforts.includes(effort) ? effort : null);
+			return {
+				id,
+				name: `${name ?? id} (codex CLI)`,
+				api: CODEX_P_API,
+				provider: CODEX_P_PROVIDER,
+				baseUrl: "",
+				reasoning: efforts.length > 0,
+				thinkingLevelMap: { off: null, minimal: level("low"), low: level("low"), medium: level("medium"), high: level("high"), xhigh: level("xhigh"), max: level("max") },
+				input: ["text", "image"],
+				contextWindow: contextWindow ?? 272_000,
+				maxTokens: 128_000,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			};
+		});
+	return [...known, ...added];
+}
+
+const codexCommand = (): string => process.env[CODEX_P_COMMAND_ENV] ?? "codex";
+
+/** Asks the Codex CLI for its models (about 1 s, no model call). */
+export const CODEX_MODEL_LISTER: CliModelLister = { command: codexCommand, args: ["debug", "models"], parse: parseCodexModels, build: codexPModelsWith };
 
 /** File extension for an attached image's type. */
 const IMAGE_EXTENSION: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
@@ -1421,7 +1473,7 @@ function streamCodexExec(
  * is interrupted, and one that reaches a Codex tool is stopped.
  */
 export function codexPProvider(options: CodexPProviderOptions = {}): Provider {
-	const command = options.command ?? process.env[CODEX_P_COMMAND_ENV] ?? "codex";
+	const command = options.command ?? codexCommand();
 	const run: CodexPRunner = options.run ?? ((request) => spawnGroup(command, request));
 	const serve: CodexPServerRunner = options.serve ?? ((request) => spawnServer(command, request));
 	const load = options.catalog ?? (() => readCatalog(run));

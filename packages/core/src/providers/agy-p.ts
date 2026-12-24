@@ -26,6 +26,7 @@ import {
 	type Usage,
 } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
+import type { CliModel, CliModelLister } from "./cli-models.ts";
 import { NEXT_TURN_NOTE, type PromptPart, pushText, renderEntriesForMatch, renderEntryParts, renderTranscriptParts } from "./claude-p.ts";
 import { parseReply } from "./kiro-p.ts";
 import { ReplyTextExtractor } from "./reply-text.ts";
@@ -161,22 +162,35 @@ function spawnRunner(command: string): AgyPRunner {
  */
 const AGY_CONTEXT = 200_000;
 
-/**
- * Antigravity CLI base model ids (the `model` config option in `agy acp`), paired with display name, context window and
- * the highest `thought_level` the model offers (`null`: no `thought_level` option, so no reasoning effort). Antigravity
- * uses account quota rather than API billing, so cost stays zero. The list follows `agy models`: agy 1.5.25 answers
- * "Unknown model ID" for Gemini 4 Argon, Gemini 3.8 Flash and GPT-OSS 120B, which earlier versions served.
- */
-const AGY_MODELS: readonly (readonly [id: string, displayName: string, contextWindow: number, topLevel: "high" | "xhigh" | null])[] = [
-	["gemini-4-neon", "Gemini 4 Neon", AGY_CONTEXT, "xhigh"],
-	["gemini-4-carbon", "Gemini 4 Carbon", AGY_CONTEXT, "high"],
-	["gemini-4-hydrogen", "Gemini 4 Hydrogen", AGY_CONTEXT, "xhigh"],
-	["gemini-pro-orchestrator-neon", "Orchestrator (Neon)", AGY_CONTEXT, null],
-	["gemini-pro-orchestrator", "Orchestrator (Carbon)", AGY_CONTEXT, null],
-	["gemini-pro-orchestrator-argon", "Orchestrator (Argon)", AGY_CONTEXT, null],
-	["claude-opus-5-5", "Claude Opus 5.5", AGY_CONTEXT, "high"],
-	["claude-sonnet-5-5", "Claude Sonnet 5.5", AGY_CONTEXT, "high"],
+/** Antigravity's models as `agy models` (1.6.2) showed them on 2026-12-24, used until the installed CLI has been asked. */
+const AGY_MODELS: readonly CliModel[] = [
+	{ id: "gemini-4-neon", name: "Gemini Neon", efforts: ["low", "medium", "high", "xhigh"] },
+	{ id: "gemini-4-carbon", name: "Gemini Carbon", efforts: ["low", "medium", "high"] },
+	{ id: "gemini-helium", name: "Gemini Helium", efforts: ["low", "medium", "high", "xhigh"] },
+	{ id: "gemini-4-hydrogen", name: "Gemini Hydrogen", efforts: ["low", "medium", "high", "xhigh"] },
+	{ id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)", efforts: [] },
+	{ id: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)", efforts: [] },
+	{ id: "claude-opus-5-5", name: "Claude Opus 5.5", efforts: ["low", "medium", "high"] },
+	{ id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", efforts: ["low", "medium", "high"] },
 ];
+
+/**
+ * Reads `agy models`: one `<id>\t<name>` a line. A model with effort levels has a line per level, `x-high` named
+ * `X (High)`; `agy acp` takes the base id (`x`) and the level apart, so those lines become one model.
+ */
+export function parseAgyModels(stdout: string): CliModel[] {
+	const models = new Map<string, CliModel & { efforts: string[] }>();
+	for (const line of stdout.split("\n")) {
+		const [, fullId, fullName] = /^([\w.-]+)\t(.+?)\s*$/.exec(line) ?? [];
+		if (!fullId || !fullName) continue;
+		const level = THOUGHT_LEVELS.find((l) => fullId.endsWith(`-${l}`) && fullName.toLowerCase().endsWith(` (${l})`));
+		const id = level ? fullId.slice(0, -level.length - 1) : fullId;
+		const model = models.get(id) ?? { id, name: level ? fullName.slice(0, -level.length - 3) : fullName, efforts: [] };
+		if (level) model.efforts.push(level);
+		models.set(id, model);
+	}
+	return [...models.values()];
+}
 
 /**
  * The efforts nexo may pick for a model, as pi's clamp reads them: `thought_level` runs low..high (plus xhigh on some
@@ -187,29 +201,38 @@ function agyThinkingLevels(topLevel: "high" | "xhigh"): ThinkingLevelMap {
 	return { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: topLevel === "xhigh" ? "xhigh" : null, max: null };
 }
 
-/** Antigravity's base models, borrowing `maxTokens` from pi-ai's Google/Anthropic catalog where an entry matches. */
-function agyPModels(): Model<string>[] {
+/**
+ * nexo's models for the ones Antigravity lists, borrowing `maxTokens` from pi-ai's Google/Anthropic catalog where an
+ * entry matches. Antigravity uses account quota rather than API billing, so cost stays zero.
+ */
+function agyPModels(listed: readonly CliModel[]): Model<string>[] {
 	const builtin = new Map<string, Model<string>>();
 	for (const provider of ["google", "anthropic"] as const) {
 		for (const m of getBuiltinModels(provider)) builtin.set(m.id, m);
 	}
-	return AGY_MODELS.map(([id, displayName, contextWindow, topLevel]) => {
+	return listed.map(({ id, name, efforts = [] }) => {
 		const base = builtin.get(id);
+		const reasoning = efforts.length > 0;
 		return {
 			...(base ?? { maxTokens: id.startsWith("gemini-") ? 65_536 : 32_000 }),
 			id,
-			name: `${displayName} (agy)`,
+			name: `${name ?? id} (agy)`,
 			api: AGY_P_API,
 			provider: AGY_P_PROVIDER,
 			baseUrl: "",
-			reasoning: topLevel !== null,
-			thinkingLevelMap: topLevel === null ? undefined : agyThinkingLevels(topLevel),
+			reasoning,
+			thinkingLevelMap: reasoning ? agyThinkingLevels(efforts.includes("xhigh") ? "xhigh" : "high") : undefined,
 			input: ["text", "image"],
-			contextWindow,
+			contextWindow: AGY_CONTEXT,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		} as Model<string>;
 	});
 }
+
+const agyCommand = (): string => process.env[AGY_P_COMMAND_ENV] ?? "agy";
+
+/** Asks the Antigravity CLI for its models (about 6 s, no quota). */
+export const AGY_MODEL_LISTER: CliModelLister = { command: agyCommand, args: ["models"], parse: parseAgyModels, build: agyPModels };
 
 function plainSchema(tool: Tool): JsonObject {
 	return JSON.parse(JSON.stringify(tool.parameters)) as JsonObject;
@@ -1248,7 +1271,7 @@ function streamAgyP(
  * are reported from ACP usage while cost stays $0.
  */
 export function agyPProvider(options: AgyPProviderOptions = {}): Provider {
-	const run = options.run ?? spawnRunner(options.command ?? process.env[AGY_P_COMMAND_ENV] ?? "agy");
+	const run = options.run ?? spawnRunner(options.command ?? agyCommand());
 	const geminiDir = options.geminiDir === undefined ? join(homedir(), ".gemini") : options.geminiDir;
 	let current: Promise<AcpConnection> | undefined;
 	const getConn = (): Promise<AcpConnection> => {
@@ -1287,7 +1310,7 @@ export function agyPProvider(options: AgyPProviderOptions = {}): Provider {
 				resolve: async () => ({ auth: {}, source: "agy CLI login" }),
 			},
 		},
-		models: agyPModels(),
+		models: agyPModels(AGY_MODELS),
 		api,
 	});
 }

@@ -23,7 +23,7 @@ export function doctorCommand(args: string[], io: CliIO, options: CliOptions): n
 	const env = options.env ?? process.env;
 	const cwd = options.cwd ?? process.cwd();
 	const paths = resolveNexoPaths(env);
-	const settings = createSettings({ paths, cwd, env, models: options.models ?? nexoModels() });
+	const settings = createSettings({ paths, cwd, env, models: options.models ?? nexoModels(paths) });
 	const report = runDoctor({ paths, settings, env, cwd });
 	io.stdout.write(values.json ? `${JSON.stringify(report, null, 2)}\n` : formatDoctor(report));
 	return report.ok ? 0 : 1;

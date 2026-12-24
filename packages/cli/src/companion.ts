@@ -8,7 +8,7 @@ type Models = Parameters<typeof createSettings>[0]["models"];
 /** nex's model for `nexo ui`: the s1 role (the small, cheap model), with the same keys and settings as `nexo run`. Null when it cannot be set up. */
 export function companionModel(options: { env: NodeJS.ProcessEnv; cwd: string; models?: Models }, paths: NexoPaths): CompanionModel | null {
 	try {
-		const models = options.models ?? nexoModels();
+		const models = options.models ?? nexoModels(paths);
 		const settings = createSettings({ paths, cwd: options.cwd, env: options.env, models });
 		// The approver (auto-classifier) tier: small and fast, and it falls back to s1 when models.approver is unset.
 		const small = approverModel(settings.loadConfig().config);

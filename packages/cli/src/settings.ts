@@ -97,7 +97,7 @@ export async function settingsCommand(args: string[], io: CliIO, options: CliOpt
 	const paths = resolveNexoPaths(env);
 	ensureNexoDirs(paths);
 	const build = (): Settings => {
-		const settings = createSettings({ paths, cwd: options.cwd ?? process.cwd(), env, models: options.models ?? nexoModels() });
+		const settings = createSettings({ paths, cwd: options.cwd ?? process.cwd(), env, models: options.models ?? nexoModels(paths) });
 		openLogger(settings, paths, "settings");
 		return settings;
 	};

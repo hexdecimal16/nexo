@@ -1,7 +1,7 @@
 import { homeCommand } from "./home-migrate.ts";
 import { areasCommand } from "./areas.ts";
 import { parseArgs } from "node:util";
-import { judgeFamilyWarnings, type RunResult } from "@nexo/core";
+import { createSettings, judgeFamilyWarnings, nexoModels, type RunResult } from "@nexo/core";
 import { EFFORTS, type Effort } from "@nexo/router";
 import { parseSkillInvocation } from "@nexo/skills";
 import { type CostReport, costReport, ensureNexoDirs, openDb, reindex, resolveNexoPaths } from "@nexo/store";
@@ -14,6 +14,7 @@ import { learnCommand, learnEventLine, memoryCommand, playbookCommand } from "./
 import { createTtyPrompter } from "./prompter.ts";
 import { reviewQueueCommand } from "./review-queue.ts";
 import { createTtyLineAsker, isInteractiveTerminal, type LineAsker, promptReview } from "./review.ts";
+import { ensureNamedModels } from "./cli-models.ts";
 import { createRuntime } from "./runtime.ts";
 import { interactiveCommand, settingsScreenCommand } from "./interactive.ts";
 import { historyCommand } from "./history.ts";
@@ -144,11 +145,16 @@ async function runCommand(args: string[], io: CliIO, options: CliOptions): Promi
 		thinkingLine = null;
 	};
 
+	const env = options.env ?? process.env;
+	const cwd = options.cwd ?? process.cwd();
+	const paths = resolveNexoPaths(env);
+	const models = options.models ?? nexoModels(paths);
+	await ensureNamedModels(models, createSettings({ paths, cwd, env, models }), io, { model: values.model, signal: options.signal });
 	const runtime = createRuntime({
-		env: options.env ?? process.env,
-		cwd: options.cwd ?? process.cwd(),
+		env,
+		cwd,
 		prompter: options.prompter ?? defaultPrompter(),
-		models: options.models,
+		models,
 		onEvent: (event) => {
 			if (event.type === "thinking_delta" && event.depth === 0) {
 				const lines = `${thinkingLine ?? ""}${event.delta}`.split("\n");

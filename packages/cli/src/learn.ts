@@ -101,7 +101,7 @@ export function openStore(options: CliOptions): Store {
 	const env = options.env ?? process.env;
 	const paths = resolveNexoPaths(env);
 	ensureNexoDirs(paths);
-	const settings = createSettings({ paths, cwd: options.cwd ?? process.cwd(), env, models: options.models ?? nexoModels() });
+	const settings = createSettings({ paths, cwd: options.cwd ?? process.cwd(), env, models: options.models ?? nexoModels(paths) });
 	const { config } = settings.loadConfig();
 	const db = openDb(paths.db);
 	return { db, redact: settings.redact, config, close: () => db.close() };

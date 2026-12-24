@@ -25,6 +25,7 @@ import {
 	type Usage,
 } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
+import type { CliModel, CliModelLister } from "./cli-models.ts";
 import { NEXT_TURN_NOTE, type PromptPart, pushText, renderEntriesForMatch, renderEntryParts, renderTranscriptParts } from "./claude-p.ts";
 import { ReplyTextExtractor } from "./reply-text.ts";
 import type { CreditUsage } from "../cost/credits.ts";
@@ -154,34 +155,51 @@ function spawnRunner(command: string): KiroPRunner {
 	};
 }
 
-/** Kiro's model ids (`kiro-cli chat --list-models`) with their context windows. Kiro bills in credits, so cost stays zero. */
-const KIRO_MODELS: readonly (readonly [id: string, contextWindow: number])[] = [
-	["auto", 1_000_000],
-	["claude-opus-5.5", 1_000_000],
-	["claude-sonnet-5.5", 1_000_000],
-	["claude-opus-5", 1_000_000],
-	["claude-sonnet-5", 1_000_000],
-	["claude-opus-4.8", 1_000_000],
-	["claude-opus-4.7", 1_000_000],
-	["claude-opus-4.6", 1_000_000],
-	["claude-sonnet-4.6", 1_000_000],
-	["claude-opus-4.5", 200_000],
-	["claude-sonnet-4.5", 200_000],
-	["claude-haiku-4.5", 200_000],
-	["gpt-5.6-sol", 1_000_000],
-	["gpt-5.6-terra", 1_000_000],
-	["gpt-5.6-luna", 1_000_000],
-	["deepseek-3.2", 164_000],
-	["minimax-m2.5", 196_000],
-	["minimax-m2.1", 196_000],
-	["glm-5", 200_000],
-	["qwen3-coder-next", 256_000],
+/** Kiro's models as `kiro-cli chat --list-models` showed them on 2026-12-24, used until the installed CLI has been asked. */
+const KIRO_MODELS: readonly CliModel[] = [
+	{ id: "auto", contextWindow: 1_000_000 },
+	{ id: "amazon-ergo", contextWindow: 1_000_000 },
+	{ id: "claude-opus-5.5", contextWindow: 1_000_000 },
+	{ id: "claude-sonnet-5.5", contextWindow: 1_000_000 },
+	{ id: "claude-haiku-5.5", contextWindow: 1_000_000 },
+	{ id: "gpt-5.6-sol", contextWindow: 986_000 },
+	{ id: "gpt-5.6-terra", contextWindow: 986_000 },
+	{ id: "gpt-5.6-luna", contextWindow: 986_000 },
+	{ id: "grok-4.7", contextWindow: 500_000 },
+	{ id: "claude-opus-5", contextWindow: 1_000_000 },
+	{ id: "claude-sonnet-5", contextWindow: 1_000_000 },
+	{ id: "claude-opus-4.8", contextWindow: 1_000_000 },
+	{ id: "claude-opus-4.7", contextWindow: 1_000_000 },
+	{ id: "claude-opus-4.6", contextWindow: 1_000_000 },
+	{ id: "claude-sonnet-4.6", contextWindow: 1_000_000 },
+	{ id: "claude-opus-4.5", contextWindow: 200_000 },
+	{ id: "claude-sonnet-4.5", contextWindow: 200_000 },
+	{ id: "claude-haiku-4.5", contextWindow: 200_000 },
+	{ id: "deepseek-3.2", contextWindow: 164_000 },
+	{ id: "minimax-m2.5", contextWindow: 196_000 },
+	{ id: "minimax-m2.1", contextWindow: 196_000 },
+	{ id: "glm-5", contextWindow: 200_000 },
+	{ id: "qwen3-coder-next", contextWindow: 256_000 },
 ];
+/** Context assumed for a model Kiro lists without one: small enough that nexo compacts in time. */
+const KIRO_CONTEXT_DEFAULT = 200_000;
 
-/** Kiro's models, borrowing pi-ai's Anthropic catalog entry (by `claude-x-5.5` → `claude-x-5-5`) where there is one. */
-function kiroPModels(): Model<string>[] {
+/** Reads `kiro-cli chat --list-models --format json`. */
+export function parseKiroModels(stdout: string): CliModel[] {
+	const { models } = JSON.parse(stdout) as { models?: unknown };
+	if (!Array.isArray(models)) throw new Error("kiro-cli printed no model list");
+	return (models as { model_id?: unknown; context_window_tokens?: unknown }[]).flatMap((m) =>
+		typeof m?.model_id === "string" ? [{ id: m.model_id, ...(typeof m.context_window_tokens === "number" ? { contextWindow: m.context_window_tokens } : {}) }] : [],
+	);
+}
+
+/**
+ * nexo's models for the ones Kiro lists, borrowing pi-ai's Anthropic catalog entry (by `claude-x-5.5` → `claude-x-5-5`)
+ * where there is one. Kiro bills in credits, so cost stays zero.
+ */
+function kiroPModels(listed: readonly CliModel[]): Model<string>[] {
 	const anthropic = new Map(getBuiltinModels("anthropic").map((m) => [m.id, m]));
-	return KIRO_MODELS.map(([id, contextWindow]) => {
+	return listed.map(({ id, contextWindow }) => {
 		const base = anthropic.get(id.replace(/\./g, "-"));
 		return {
 			...(base ?? { reasoning: id.startsWith("claude-") || id === "auto", maxTokens: 32_000 }),
@@ -191,11 +209,16 @@ function kiroPModels(): Model<string>[] {
 			provider: KIRO_P_PROVIDER,
 			baseUrl: "",
 			input: ["text", "image"],
-			contextWindow,
+			contextWindow: contextWindow ?? KIRO_CONTEXT_DEFAULT,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		} as Model<string>;
 	});
 }
+
+const kiroCommand = (): string => process.env[KIRO_P_COMMAND_ENV] ?? "kiro-cli";
+
+/** Asks the Kiro CLI for its models (about 2 s, no credits). */
+export const KIRO_MODEL_LISTER: CliModelLister = { command: kiroCommand, args: ["chat", "--list-models", "--format", "json"], parse: parseKiroModels, build: kiroPModels };
 
 function plainSchema(tool: Tool): JsonObject {
 	return JSON.parse(JSON.stringify(tool.parameters)) as JsonObject;
@@ -977,7 +1000,7 @@ function streamKiroP(
  * (`usageCredits`) and an input-token estimate from the context fill Kiro reports, and no cost.
  */
 export function kiroPProvider(options: KiroPProviderOptions = {}): Provider {
-	const run = options.run ?? spawnRunner(options.command ?? process.env[KIRO_P_COMMAND_ENV] ?? "kiro-cli");
+	const run = options.run ?? spawnRunner(options.command ?? kiroCommand());
 	let current: Promise<AcpConnection> | undefined;
 	const getConn = (): Promise<AcpConnection> => {
 		if (current) return current;
@@ -1011,7 +1034,7 @@ export function kiroPProvider(options: KiroPProviderOptions = {}): Provider {
 				resolve: async () => ({ auth: {}, source: "kiro-cli login" }),
 			},
 		},
-		models: kiroPModels(),
+		models: kiroPModels(KIRO_MODELS),
 		api,
 	});
 }

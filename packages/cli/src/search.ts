@@ -18,7 +18,7 @@ export async function searchCommand(args: string[], io: CliIO, options: CliOptio
 	const env = options.env ?? process.env;
 	const paths = resolveNexoPaths(env);
 	ensureNexoDirs(paths);
-	const settings = createSettings({ paths, cwd: options.cwd ?? process.cwd(), env, models: options.models ?? nexoModels() });
+	const settings = createSettings({ paths, cwd: options.cwd ?? process.cwd(), env, models: options.models ?? nexoModels(paths) });
 	openLogger(settings, paths, "search");
 	let count = DEFAULT_CONFIG.tools.webSearch.count;
 	try {

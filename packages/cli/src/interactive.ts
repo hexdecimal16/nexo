@@ -8,6 +8,7 @@ import { ensureNexoDirs, getSessionRow, openDb, resolveNexoPaths, sessionNotFoun
 import { NexoError, toErrorPayload } from "@nexo/telemetry";
 import { restoreTerminal, runInteractive, runSessionPicker, runSettingsScreen } from "@nexo/tui";
 import { type CliIO, type CliOptions, type CliStdio, EXIT_SIGINT, exitCodeFor, printError, type ProcessLike, requireTerminal, usageError } from "./common.ts";
+import { ensureNamedModels, refreshCliModelsInBackground } from "./cli-models.ts";
 import { openLogger } from "./runtime.ts";
 
 export interface CrashHandlerOptions {
@@ -92,7 +93,7 @@ export async function interactiveCommand(args: string[], io: CliIO, options: Cli
 	const cwd = options.cwd ?? process.cwd();
 	const paths = resolveNexoPaths(env);
 	ensureNexoDirs(paths);
-	const models = options.models ?? nexoModels();
+	const models = options.models ?? nexoModels(paths);
 	const settings = createSettings({ paths, cwd, env, models });
 	const db = openDb(paths.db);
 	// Shares the open session with nexo remote whenever it runs; does nothing until then.
@@ -157,6 +158,8 @@ export async function interactiveCommand(args: string[], io: CliIO, options: Cli
 			app: "terminal",
 		};
 	};
+	await ensureNamedModels(models, settings, io, { model: parsed.model, signal: options.signal });
+	const stopModelRefresh = refreshCliModelsInBackground(models, openLogger(settings, paths, "tui"));
 	try {
 		const code = await runInteractive({
 			settings,
@@ -189,6 +192,7 @@ export async function interactiveCommand(args: string[], io: CliIO, options: Cli
 		await mcp?.close();
 		return finish(exitCodeFor(payload.code));
 	} finally {
+		stopModelRefresh();
 		dispose();
 	}
 }
@@ -199,8 +203,10 @@ export async function settingsScreenCommand(io: CliIO, options: CliOptions, stdi
 	const env = options.env ?? process.env;
 	const paths = resolveNexoPaths(env);
 	ensureNexoDirs(paths);
-	const settings = createSettings({ paths, cwd: options.cwd ?? process.cwd(), env, models: options.models ?? nexoModels() });
-	openLogger(settings, paths, "settings");
+	const models = options.models ?? nexoModels(paths);
+	const settings = createSettings({ paths, cwd: options.cwd ?? process.cwd(), env, models });
+	const logger = openLogger(settings, paths, "settings");
+	const stopModelRefresh = refreshCliModelsInBackground(models, logger);
 	const dispose = installCrashHandlers({ proc: options.proc ?? process, restore: restoreTerminal, redact: settings.redact, stderr: io.stderr, exit: options.exit ?? ((code) => process.exit(code)) });
 	try {
 		const result = await runSettingsScreen({ settings, terminal: options.terminal, signal: options.signal });
@@ -210,6 +216,7 @@ export async function settingsScreenCommand(io: CliIO, options: CliOptions, stdi
 		}
 		return result.completed ? 0 : 1;
 	} finally {
+		stopModelRefresh();
 		dispose();
 	}
 }
