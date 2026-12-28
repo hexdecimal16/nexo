@@ -1,47 +1,62 @@
-import { type Component, Container, SelectList, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { Container, matchesKey, type SelectItem, SelectList } from "@earendil-works/pi-tui";
 import type { ApprovalAnswer, ApprovalRequest, Prompter, QuestionAnswer, QuestionRequest } from "@nexo/tools";
-import { fitLines } from "./components.ts";
+import { BoxScroll, fitBox, type FittedBox } from "./box-fit.ts";
 import { QuestionBox } from "./questions.ts";
 import { escapeControl } from "./text.ts";
 import { selectListTheme, style } from "./theme.ts";
 
 /** The question, the optional note, the Allow once / Always allow / Deny list and a key hint, in a bordered box. */
-class ApprovalBox extends Container {
+class ApprovalBox extends Container implements FittedBox {
 	private readonly question: string;
 	private readonly note: string | undefined;
 	readonly list: SelectList;
+	private readonly labels: readonly SelectItem[];
 	private readonly acceptInputAt: number;
 	private readonly now: () => number;
 	private readonly hint: string;
-	constructor(question: string, note: string | undefined, list: SelectList, guardMs: number, now: () => number, hint: string) {
+	private readonly scroll = new BoxScroll();
+	/** False while the terminal is too small to show the command, which must not be approved unseen. */
+	private answerable = true;
+	constructor(question: string, note: string | undefined, labels: readonly SelectItem[], guardMs: number, now: () => number, hint: string) {
 		super();
 		this.hint = hint;
 		this.question = question;
 		this.note = note;
-		this.list = list;
+		this.labels = labels;
+		this.list = new SelectList([...labels], labels.length, selectListTheme);
 		this.now = now;
 		this.acceptInputAt = now() + guardMs;
 	}
 	/** Keys typed ahead (for example an Enter meant for the editor) are dropped until the guard time has passed. */
 	handleInput(data: string): void {
 		if (this.now() < this.acceptInputAt) return;
+		if (!this.answerable && !matchesKey(data, "escape") && !matchesKey(data, "ctrl+c")) return;
+		if (this.scroll.handleInput(data)) return;
 		this.list.handleInput(data);
 	}
 	override render(width: number): string[] {
-		return fitLines(this.renderBox(width), width);
+		return this.renderWithin(width, Number.POSITIVE_INFINITY);
 	}
-	private renderBox(width: number): string[] {
-		const inner = Math.max(1, width - 4);
-		const border = (s: string) => style.yellow(s);
-		const row = (s: string) => `${border("│")} ${truncateToWidth(s, inner, "…", true)} ${border("│")}`;
-		const lines = [border(`╭${"─".repeat(inner + 2)}╮`)];
-		lines.push(row(style.bold(style.yellow("Approval needed"))));
-		for (const line of wrapTextWithAnsi(this.question, inner)) lines.push(row(line));
-		if (this.note) for (const line of wrapTextWithAnsi(this.note, inner)) lines.push(row(style.gray(line)));
-		lines.push(row(""));
-		for (const line of this.list.render(inner)) lines.push(row(line));
-		for (const line of wrapTextWithAnsi(this.hint, inner)) lines.push(row(style.gray(line)));
-		lines.push(border(`╰${"─".repeat(inner + 2)}╯`));
+	renderWithin(width: number, maxRows: number): string[] {
+		const selected = this.list.getSelectedItem();
+		const { lines, answerable } = fitBox(
+			{
+				color: style.yellow,
+				title: "Approval needed",
+				body: [{ text: this.question }, ...(this.note ? [{ text: this.note, color: style.gray }] : [])],
+				choices: this.list.render(Math.max(1, width - 4)).map((row) => ({ row })),
+				selected: this.labels.findIndex((item) => item.value === selected?.value),
+				countChoices: true,
+				gap: false,
+				hint: this.hint,
+				shortHint: "enter select · esc deny",
+				noRoom: "Approval waiting: enlarge the terminal to answer · esc deny",
+			},
+			this.scroll,
+			width,
+			maxRows,
+		);
+		this.answerable = answerable;
 		return lines;
 	}
 }
@@ -49,7 +64,7 @@ class ApprovalBox extends Container {
 /** Where the approval box is drawn. */
 export interface ApprovalHost {
 	/** Shows the box (focused) in place of the editor and returns a function that puts the editor back. */
-	show(box: Component): () => void;
+	show(box: FittedBox): () => void;
 }
 
 export interface ApprovalPrompterOptions {
@@ -85,11 +100,11 @@ export function createApprovalPrompter(host: ApprovalHost, options: ApprovalProm
 				...(request.alwaysLabel ? [{ value: "always", label: escapeControl(redact(request.alwaysLabel)) }] : []),
 				{ value: "deny", label: "Deny" },
 			];
-			const list = new SelectList(options, options.length, selectListTheme);
-			list.setSelectedIndex(options.length - 1);
 			const note = request.note ? escapeControl(redact(request.note)) : undefined;
 			const extra = extraHint();
-			const box: Component = new ApprovalBox(escapeControl(redact(request.question)), note, list, guardMs, now, extra ? `${KEY_HINT} · ${extra}` : KEY_HINT);
+			const box = new ApprovalBox(escapeControl(redact(request.question)), note, options, guardMs, now, extra ? `${KEY_HINT} · ${extra}` : KEY_HINT);
+			const { list } = box;
+			list.setSelectedIndex(options.length - 1);
 			const hide = host.show(box);
 			let settled = false;
 			const finish = (answer: ApprovalAnswer) => {

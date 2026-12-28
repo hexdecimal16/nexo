@@ -20,6 +20,7 @@ import { type Db, getSessionRow, reviewQueue, type ScoreStatus, sessionNotFound,
 import { type ErrorPayload, NexoError, toErrorPayload } from "@nexo/telemetry";
 import { describeSessionRule, type Prompter } from "@nexo/tools";
 import { createApprovalPrompter } from "./approvals.ts";
+import { BelowChat, type FittedBox } from "./box-fit.ts";
 import type { ChatShare, ShareSource } from "./share.ts";
 import { helpText, isSkillCommand, parseSlashCommand, SLASH_COMMANDS, skillSlashCommands } from "./commands.ts";
 import { ChatScreen } from "./chat-screen.ts";
@@ -186,6 +187,8 @@ class InteractiveApp {
 	/** The ctrl+o transcript on the alternate screen, while it is open; the chat's TUI is stopped meanwhile. */
 	private transcript: TuiAltScreen | null = null;
 	private readonly slot = new Container();
+	/** The approval or question box in the slot, while one waits for an answer. */
+	private box: FittedBox | null = null;
 	private readonly editor: Editor;
 	private readonly ticker = new Ticker();
 	private readonly now: () => number;
@@ -263,11 +266,17 @@ class InteractiveApp {
 		);
 		const root = new SafeContainer();
 		root.addChild(this.chat);
-		root.addChild(this.livePanel);
-		root.addChild(this.status);
-		root.addChild(this.queueView);
-		root.addChild(this.slot);
-		root.addChild(new DynamicLine(() => this.footerText()));
+		root.addChild(
+			new BelowChat({
+				rows: () => this.terminal.rows,
+				panel: this.livePanel,
+				status: this.status,
+				queue: this.queueView,
+				slot: this.slot,
+				footer: new DynamicLine(() => this.footerText()),
+				box: () => this.box,
+			}),
+		);
 		this.tui.addChild(root);
 		this.tui.addInputListener((data) => this.onKey(data));
 		options.share?.attach({
@@ -364,23 +373,33 @@ class InteractiveApp {
 
 	private showEditor(): void {
 		this.screen = "chat";
+		this.box = null;
 		this.slot.clear();
 		this.slot.addChild(this.editor);
 		this.tui.setFocus(this.editor);
 		this.tui.requestRender();
 	}
 
-	/** Swaps the editor for an approval box; the editor keeps its draft and comes back when the returned function runs. */
-	private showApproval(box: Component): () => void {
+	/**
+	 * Swaps the editor for an approval or question box; the editor keeps its draft and comes back when the returned
+	 * function runs. Nothing is animated meanwhile: the box can wait for days, and every frame renders the session.
+	 */
+	private showApproval(box: FittedBox): () => void {
 		// The question is asked in the chat, so the transcript closes for it.
 		this.closeTranscript();
 		this.screen = "approval";
+		this.box = box;
+		this.stopTicker();
+		this.status.addChild(new Block("waiting for your answer", style.gray, " "));
 		this.slot.clear();
 		this.slot.addChild(box);
 		this.tui.setFocus(box);
 		this.tui.requestRender();
 		return () => {
-			if (this.slot.children.includes(box)) this.showEditor();
+			if (!this.slot.children.includes(box)) return;
+			this.stopTicker();
+			if (this.running) this.startTicker();
+			this.showEditor();
 		};
 	}
 

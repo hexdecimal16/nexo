@@ -514,6 +514,14 @@ export class LivePanel implements Component {
 		if (lines.length > 0 && lines[0] !== "") lines.unshift("");
 		return lines;
 	}
+	/** One line counting the rows, for when a box needs the space; nothing when there are none. */
+	summary(width: number): string[] {
+		if (this.rows.length === 0) return [];
+		const running = this.rows.filter((row) => row.running).length;
+		const done = this.rows.length - running;
+		const counts = [...(running > 0 ? [`${running} running`] : []), ...(done > 0 ? [`${done} finished`] : [])];
+		return [truncateToWidth(style.gray(`  ↳ ${counts.join(" · ")}`), width)];
+	}
 	render(width: number): string[] {
 		if (this.rows.length === 0) return [];
 		const budget = Math.max(3, this.maxRows());

@@ -6,6 +6,7 @@ export class FakeTerminal implements Terminal {
 	started = false;
 	stopped = false;
 	private onInput: ((data: string) => void) | null = null;
+	private onResize: () => void = () => {};
 	private width: number;
 	private height: number;
 
@@ -14,10 +15,11 @@ export class FakeTerminal implements Terminal {
 		this.height = rows;
 	}
 
-	start(onInput: (data: string) => void, _onResize: () => void): void {
+	start(onInput: (data: string) => void, onResize: () => void): void {
 		this.started = true;
 		this.stopped = false;
 		this.onInput = onInput;
+		this.onResize = onResize;
 	}
 
 	stop(): void {
@@ -52,6 +54,13 @@ export class FakeTerminal implements Terminal {
 	setTitle(): void {}
 	setProgress(): void {}
 	setProgramStatus(): void {}
+
+	/** Changes the size like a dragged window edge. */
+	resize(columns: number, rows: number): void {
+		this.width = columns;
+		this.height = rows;
+		this.onResize();
+	}
 
 	/** Sends raw input, as one chunk. */
 	send(data: string): void {
@@ -93,6 +102,10 @@ export const KEY = {
 	ctrlCRelease: "\x1b[99;5:3u",
 	up: "\x1b[A",
 	down: "\x1b[B",
+	left: "\x1b[D",
+	right: "\x1b[C",
+	pageUp: "\x1b[5~",
+	pageDown: "\x1b[6~",
 	backspace: "\x7f",
 } as const;
 

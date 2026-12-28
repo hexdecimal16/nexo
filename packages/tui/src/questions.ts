@@ -1,6 +1,6 @@
-import { Container, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { Container, matchesKey } from "@earendil-works/pi-tui";
 import type { Question, QuestionAnswer, QuestionAnswerItem, QuestionRequest } from "@nexo/tools";
-import { fitLines } from "./components.ts";
+import { type BoxChoice, BoxScroll, fitBox, type FittedBox } from "./box-fit.ts";
 import { style } from "./theme.ts";
 
 const UP = "\u001b[A";
@@ -22,7 +22,7 @@ export interface QuestionBoxOptions {
  * An `ask_user` box: one question at a time, ↑↓ to move, space to toggle (multi-select), enter to answer, and a
  * "Type your own answer" row that opens a one-line text field. Esc declines the whole request.
  */
-export class QuestionBox extends Container {
+export class QuestionBox extends Container implements FittedBox {
 	private index = 0;
 	private cursor = 0;
 	private picked = new Set<number>();
@@ -30,6 +30,9 @@ export class QuestionBox extends Container {
 	private draft = "";
 	private inPaste = false;
 	private pasteBuffer = "";
+	private readonly scroll = new BoxScroll();
+	/** False while the terminal is too small to show the question. */
+	private answerable = true;
 	private readonly answers: QuestionAnswerItem[] = [];
 	private readonly request: QuestionRequest;
 	private readonly onDone: (answer: QuestionAnswer | null) => void;
@@ -48,6 +51,11 @@ export class QuestionBox extends Container {
 
 	handleInput(data: string): void {
 		if (this.options.now() < this.options.guardUntil) return;
+		if (!this.answerable) {
+			if (matchesKey(data, "escape")) this.onDone(null);
+			return;
+		}
+		if (!this.inPaste && this.scroll.handleInput(data)) return;
 		const q = this.question;
 		const other = q.options.length;
 		if (this.typing) {
@@ -104,6 +112,7 @@ export class QuestionBox extends Container {
 		this.answers.push({ question: this.question.question, selected, ...(text ? { text } : {}) });
 		this.index++;
 		this.cursor = 0;
+		this.scroll.reset();
 		this.picked = new Set();
 		this.typing = false;
 		this.draft = "";
@@ -113,35 +122,43 @@ export class QuestionBox extends Container {
 	}
 
 	override render(width: number): string[] {
+		return this.renderWithin(width, Number.POSITIVE_INFINITY);
+	}
+
+	renderWithin(width: number, maxRows: number): string[] {
 		if (this.index >= this.request.questions.length) return [];
-		const inner = Math.max(1, width - 4);
 		const clean = this.options.clean;
-		const border = (s: string) => style.cyan(s);
-		const row = (s: string) => `${border("│")} ${truncateToWidth(s, inner, "…", true)} ${border("│")}`;
 		const q = this.question;
 		const total = this.request.questions.length;
-		const lines = [border(`╭${"─".repeat(inner + 2)}╮`)];
 		const title = `Question${total > 1 ? ` ${this.index + 1}/${total}` : ""}${q.header ? ` · ${clean(q.header)}` : ""}`;
-		lines.push(row(style.bold(style.cyan(title))));
-		for (const line of wrapTextWithAnsi(clean(q.question), inner)) lines.push(row(line));
-		lines.push(row(""));
-		q.options.forEach((o, i) => {
+		const pick = (label: string, here: boolean) => (here ? style.bold(`→ ${label}`) : `  ${label}`);
+		const choices: BoxChoice[] = q.options.map((o, i) => {
 			const mark = q.multiSelect ? (this.picked.has(i) ? "[x] " : "[ ] ") : "";
-			const here = this.cursor === i;
-			const label = `${here ? "→ " : "  "}${mark}${clean(o.label)}`;
-			lines.push(row(here ? style.bold(label) : label));
-			if (o.description) for (const line of wrapTextWithAnsi(clean(o.description), Math.max(1, inner - 4))) lines.push(row(style.gray(`    ${line}`)));
+			return { row: pick(`${mark}${clean(o.label)}`, this.cursor === i), ...(o.description ? { about: clean(o.description) } : {}) };
 		});
-		const onOther = this.cursor === q.options.length;
-		const otherLabel = `${onOther ? "→ " : "  "}${OTHER_LABEL}`;
-		lines.push(row(onOther ? style.bold(otherLabel) : otherLabel));
-		if (this.typing) lines.push(row(`  › ${this.draft}▏`));
-		lines.push(row(""));
-		const hint = this.typing
-			? "type your answer · enter send · esc back to the options"
-			: `↑↓ choose${q.multiSelect ? " · space toggle" : ""} · enter answer · esc skip all questions · ctrl-c stop the turn`;
-		for (const line of wrapTextWithAnsi(hint, inner)) lines.push(row(style.gray(line)));
-		lines.push(border(`╰${"─".repeat(inner + 2)}╯`));
-		return fitLines(lines, width);
+		choices.push({ row: pick(OTHER_LABEL, this.cursor === q.options.length) });
+		if (this.typing) choices.push({ row: `  › ${this.draft}▏` });
+		const { lines, answerable } = fitBox(
+			{
+				color: style.cyan,
+				title,
+				shortTitle: title,
+				body: [{ text: clean(q.question) }],
+				choices,
+				selected: this.typing ? choices.length - 1 : this.cursor,
+				countChoices: !this.typing,
+				gap: true,
+				hint: this.typing
+					? "type your answer · enter send · esc back to the options"
+					: `↑↓ choose${q.multiSelect ? " · space toggle" : ""} · enter answer · esc skip all questions · ctrl-c stop the turn`,
+				shortHint: this.typing ? "enter send · esc back" : `${q.multiSelect ? "space toggle · " : ""}enter answer · esc skip`,
+				noRoom: "Question waiting: enlarge the terminal to answer · esc skip",
+			},
+			this.scroll,
+			width,
+			maxRows,
+		);
+		this.answerable = answerable;
+		return lines;
 	}
 }
